@@ -1,0 +1,28 @@
+[package]
+name = "gamepods-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "End-to-end USB Bluetooth AirPods Gaming Mode connection, AACP jitter control, and real-time audio streaming engine"
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:tracing-subscriber"]
+
+[[bin]]
+name = "gamepods-core"
+path = "src/bin/gamepods_core.rs"
+required-features = ["cli"]
+
+[dependencies]
+gamepods-audio.workspace = true
+gamepods-bt.workspace = true
+gamepods-protocol.workspace = true
+clap = { version = "4", features = ["derive", "env"], optional = true }
+rand = "0.8"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }

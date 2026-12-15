@@ -1,0 +1,44 @@
+name: USB Bluetooth Dongle Compatibility Report
+description: Report test results or quirks for a USB Bluetooth adapter with gamepods-core
+labels: ["hardware", "dongle"]
+body:
+  - type: input
+    id: vid_pid
+    attributes:
+      label: Adapter Vendor ID & Product ID (VID:PID)
+      placeholder: "e.g., 33FA:0012"
+    validations:
+      required: true
+  - type: input
+    id: chipset
+    attributes:
+      label: Brand, Model & Chipset (if known)
+      placeholder: "e.g., UGREEN BT 6.0 / Barrot BR8654"
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Observed Result
+      options:
+        - Works reliably in Gaming Mode (30 ms)
+        - Connects but drops / stalls after some time
+        - Fails to pair or connect
+        - Fails to open USB device
+    validations:
+      required: true
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS, Arch & Driver
+      placeholder: "e.g., Windows 11 x64 (WinUSB), Linux 6.12 aarch64 (udev)"
+    validations:
+      required: true
+  - type: textarea
+    id: trace
+    attributes:
+      label: Probe Output & `RUST_LOG=debug` Notes
+      description: Paste `gamepods-core probe` output and any HCI errors or disconnect reasons.
+      render: text
+    validations:
+      required: true

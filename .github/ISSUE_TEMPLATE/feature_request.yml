@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new protocol capability, codec improvement, or platform feature
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Goal
+      description: What AirPods Gaming Mode, Bluetooth, or audio capability are you trying to enable?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Which crate(s) should own it, and how can it be tested without physical hardware?
+    validations:
+      required: true

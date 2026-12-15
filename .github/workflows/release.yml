@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Format & Zero-OS Protocol
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            install_linux_deps: true
+            archive: tar.gz
+            bin: gamepods-core
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            install_linux_deps: true
+            archive: tar.gz
+            bin: gamepods-core
+            cross: false
+          - target: aarch64-apple-darwin
+            os: macos-15
+            install_linux_deps: false
+            archive: tar.gz
+            bin: gamepods-core
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-15
+            install_linux_deps: false
+            archive: tar.gz
+            bin: gamepods-core
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            install_linux_deps: false
+            archive: zip
+            bin: gamepods-core.exe
+            cross: false
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            install_linux_deps: false
+            archive: zip
+            bin: gamepods-core.exe
+            cross: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native prerequisites
+        if: matrix.install_linux_deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Run native tests
+        if: ${{ !matrix.cross }}
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin gamepods-core
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          STAGE="gamepods-core-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $Stage = "gamepods-core-$Tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist\$Stage" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$Stage\"
+          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist\$Stage\"
+          Compress-Archive -Path "dist\$Stage" -DestinationPath "dist\$Stage.zip" -Force
+          Remove-Item -Recurse -Force "dist\$Stage"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "gamepods-core ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt

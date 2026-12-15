@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gamepods-protocol",
+    "crates/gamepods-bt",
+    "crates/gamepods-audio",
+    "crates/gamepods-engine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Luke Rhodes", "GamePods Core Contributors"]
+repository = "https://github.com/lprhodes/gamepods-core"
+
+[workspace.dependencies]
+gamepods-protocol = { path = "crates/gamepods-protocol" }
+gamepods-bt = { path = "crates/gamepods-bt" }
+gamepods-audio = { path = "crates/gamepods-audio" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+tracing = "0.1"

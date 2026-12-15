@@ -1,0 +1,28 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+If you discover a security vulnerability in `gamepods-core` — for example, a parser panic or out-of-bounds read triggered by crafted Bluetooth/BLE packets, a link-key storage permission leak, an encryption downgrade bypass, or a dynamic library hijack in FDK-AAC loading — please **do not** open a public GitHub issue.
+
+Instead, report it privately via **GitHub Security Advisories** ("Report a vulnerability" in the repository's **Security** tab) so we can investigate, prepare a fix, and coordinate disclosure responsibly.
+
+Please include:
+- The affected crate(s) and commit SHA / version
+- Steps or a minimal packet/test vector to reproduce the issue
+- Expected impact (DoS, memory safety, key disclosure, privilege escalation, etc.)
+
+---
+
+## Security Boundaries & Guarantees
+
+`gamepods-core` enforces the following boundaries by design:
+
+1. **Bluetooth / BLE Untrusted Input (`gamepods-bt`, `gamepods-protocol`):**
+   - All incoming HCI, ACL, L2CAP, SDP, AVRCP, AACP, and BLE Continuity packets are parsed with checked lengths and bounded recursion to prevent crashes or resource exhaustion from nearby devices.
+2. **Encryption Key Strength (`gamepods-bt/src/hci.rs`):**
+   - `HCI_Set_Min_Encryption_Key_Size(16)` enforces a 128-bit minimum encryption key size against KNOB downgrade attacks, including on Barrot controllers where Secure Connections Host Support is disabled for firmware stability.
+3. **Link-Key Storage (`gamepods-bt/src/keystore.rs`):**
+   - Paired Bluetooth link keys are persisted atomically via temporary files with restrictive `0o600` permissions on Unix. Never commit `keys.json` files.
+4. **Optional Codec Loading (`gamepods-audio/src/codecs/eld.rs`, `gamepods-engine`):**
+   - Process DLL search order is hardened on Windows (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`) before any dynamic load.
+   - `GAMEPODS_FDK_AAC_PATH` rejects bare filenames and relative paths; only explicit absolute paths are accepted.
