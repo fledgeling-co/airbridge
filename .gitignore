@@ -14,3 +14,4 @@ keys.json
 .idea/
 .vscode/
 .worktrees/
+.code-review/

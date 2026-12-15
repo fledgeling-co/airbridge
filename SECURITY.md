@@ -19,10 +19,13 @@ Please include:
 
 1. **Bluetooth / BLE Untrusted Input (`gamepods-bt`, `gamepods-protocol`):**
    - All incoming HCI, ACL, L2CAP, SDP, AVRCP, AACP, and BLE Continuity packets are parsed with checked lengths and bounded recursion to prevent crashes or resource exhaustion from nearby devices.
-2. **Encryption Key Strength (`gamepods-bt/src/hci.rs`):**
+2. **Encryption Key Strength & L2CAP Security Mode 4 (`gamepods-bt/src/hci.rs`, `gamepods-bt/src/l2cap.rs`):**
    - `HCI_Set_Min_Encryption_Key_Size(16)` enforces a 128-bit minimum encryption key size against KNOB downgrade attacks, including on Barrot controllers where Secure Connections Host Support is disabled for firmware stability.
+   - `HciHost::is_link_encrypted` only authorizes an ACL handle after `HCI_Read_Encryption_Key_Size` confirms `>= 16` octets; `L2capManager` rejects any incoming or outgoing non-SDP L2CAP channel (`PSM != 0x0001`) on unencrypted links (`SECURITY_BLOCK`).
+   - SSP Just Works pairing defaults to disabled (fail-closed) and is scoped to the explicit target `BdAddr` during active pairing, rejecting unsolicited `IO_CAPABILITY_REQUEST`, `USER_CONFIRMATION_REQUEST`, and `LinkKeyNotification` overwrites from other devices.
 3. **Link-Key Storage (`gamepods-bt/src/keystore.rs`):**
    - Paired Bluetooth link keys are persisted atomically via temporary files with restrictive `0o600` permissions on Unix. Never commit `keys.json` files.
 4. **Optional Codec Loading (`gamepods-audio/src/codecs/eld.rs`, `gamepods-engine`):**
    - Process DLL search order is hardened on Windows (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`) before any dynamic load.
    - `GAMEPODS_FDK_AAC_PATH` rejects bare filenames and relative paths; only explicit absolute paths are accepted.
+   - On macOS, automatic sibling/Frameworks FDK-AAC probing is restricted to binaries executing inside a genuine `.app/Contents/MacOS/` bundle.

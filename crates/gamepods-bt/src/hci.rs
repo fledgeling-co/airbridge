@@ -45,6 +45,7 @@ pub mod opcodes {
     pub const IO_CAPABILITY_REQUEST_REPLY: u16 = 0x042B;
     pub const USER_CONFIRMATION_REQUEST_REPLY: u16 = 0x042C;
     pub const USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY: u16 = 0x042D;
+    pub const IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = 0x0434;
 
     // Link Policy (OGF 0x02)
     pub const SNIFF_MODE: u16 = 0x0803;
@@ -700,6 +701,9 @@ struct SharedState {
     /// on its own while no `create_connection` was waiting.
     active_peers: HashMap<BdAddr, (u16, u8)>,
     encrypted_handles: HashSet<u16>,
+    /// Subset of `encrypted_handles` whose key size has been verified `>= MIN_ENCRYPTION_KEY_SIZE_OCTETS`
+    /// via `HCI_Read_Encryption_Key_Size` (gates Bluetooth Security Mode 4 L2CAP channels).
+    verified_encrypted_handles: HashSet<u16>,
     host_encrypting_handles: HashSet<u16>,
     enc_verify_cancels: HashMap<u16, oneshot::Sender<()>>,
     ble_scan_mode: BleScanMode,
@@ -710,7 +714,18 @@ struct SharedState {
     /// `ConnectionComplete` does not abort `create_connection` before the accepted link completes.
     adopting_peer: Option<BdAddr>,
     remote_name_target: Option<BdAddr>,
+    /// Legacy global toggle for SSP Just Works auto-accept (defaults to `false`; prefer
+    /// peer-scoped `ssp_pairing_target`).
     ssp_auto_just_works: bool,
+    /// Explicit peer currently authorized for SSP Just Works pairing and link-key persistence.
+    ssp_pairing_target: Option<BdAddr>,
+}
+
+impl SharedState {
+    fn is_ssp_authorized(&self, peer: BdAddr) -> bool {
+        self.ssp_pairing_target == Some(peer)
+            || (self.ssp_pairing_target.is_none() && self.ssp_auto_just_works)
+    }
 }
 
 impl Default for SharedState {
@@ -728,6 +743,7 @@ impl Default for SharedState {
             active_handles: HashSet::new(),
             active_peers: HashMap::new(),
             encrypted_handles: HashSet::new(),
+            verified_encrypted_handles: HashSet::new(),
             host_encrypting_handles: HashSet::new(),
             enc_verify_cancels: HashMap::new(),
             ble_scan_mode: BleScanMode::Stopped,
@@ -735,7 +751,8 @@ impl Default for SharedState {
             paging_target: None,
             adopting_peer: None,
             remote_name_target: None,
-            ssp_auto_just_works: true,
+            ssp_auto_just_works: false,
+            ssp_pairing_target: None,
         }
     }
 }
@@ -999,11 +1016,53 @@ impl HciHost {
             .unwrap_or(BleScanMode::Stopped)
     }
 
-    /// Configure whether incoming SSP Just Works requests are automatically answered.
+    /// Configure whether incoming SSP Just Works requests are automatically answered for any peer.
+    ///
+    /// Defaults to `false`. Prefer [`Self::set_ssp_pairing_target`] so pairing and link-key
+    /// persistence stay scoped to one explicitly requested headset address.
     pub fn set_ssp_auto_just_works(&self, enabled: bool) {
         if let Ok(mut s) = self.state.write() {
             s.ssp_auto_just_works = enabled;
+            if !enabled {
+                s.ssp_pairing_target = None;
+            }
         }
+    }
+
+    /// Scope automatic SSP Just Works pairing and `LinkKeyNotification` persistence strictly to
+    /// `peer` (`Some(addr)` during an explicit user-initiated pairing flow, `None` otherwise).
+    pub fn set_ssp_pairing_target(&self, peer: Option<BdAddr>) {
+        if let Ok(mut s) = self.state.write() {
+            s.ssp_pairing_target = peer;
+            if peer.is_none() {
+                s.ssp_auto_just_works = false;
+            }
+        }
+    }
+
+    /// Returns `true` only when `handle` has active baseband encryption whose key size has been
+    /// verified `>= MIN_ENCRYPTION_KEY_SIZE_OCTETS` (16 octets / 128 bits).
+    #[must_use]
+    pub fn is_link_encrypted(&self, handle: u16) -> bool {
+        let h = handle & 0x0FFF;
+        self.state
+            .read()
+            .map(|s| s.verified_encrypted_handles.contains(&h))
+            .unwrap_or(false)
+    }
+
+    /// Returns all currently active ACL handles for peers other than `keep_peer`.
+    #[must_use]
+    pub fn other_active_handles(&self, keep_peer: BdAddr) -> Vec<u16> {
+        self.state
+            .read()
+            .map(|s| {
+                s.active_peers
+                    .iter()
+                    .filter_map(|(addr, (handle, _))| (*addr != keep_peer).then_some(*handle))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Configure how incoming BR/EDR `ConnectionRequest` events are handled.
@@ -1171,6 +1230,7 @@ impl HciHost {
         }
         if let Ok(mut s) = self.state.write() {
             s.encrypted_handles.insert(h);
+            s.verified_encrypted_handles.insert(h);
         }
         Ok(key_size)
     }
@@ -2014,6 +2074,7 @@ impl HciHost {
                 s.host_encrypting_handles.insert(h);
             } else {
                 s.encrypted_handles.remove(&h);
+                s.verified_encrypted_handles.remove(&h);
             }
         }
         let _host_enc_guard = enable.then(|| HostEncryptGuard {
@@ -2562,6 +2623,7 @@ async fn handle_parsed_event(
                     s.active_handles.remove(&h);
                     s.active_peers.retain(|_, (ph, _)| *ph != h);
                     s.encrypted_handles.remove(&h);
+                    s.verified_encrypted_handles.remove(&h);
                     s.host_encrypting_handles.remove(&h);
                     if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
                         let _ = cancel.send(());
@@ -2599,6 +2661,7 @@ async fn handle_parsed_event(
                         if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
                             let _ = cancel.send(());
                         }
+                        s.verified_encrypted_handles.remove(&h);
                         s.encrypted_handles.remove(&h)
                     })
                     .unwrap_or(false);
@@ -2727,11 +2790,14 @@ async fn handle_parsed_event(
             }
         }
         ParsedHciEvent::IoCapabilityRequest { addr } => {
-            let auto = state.read().map(|s| s.ssp_auto_just_works).unwrap_or(true);
-            if auto {
-                let cmd_clone = cmd.clone();
-                let peer = *addr;
-                tokio::spawn(async move {
+            let authorized = state
+                .read()
+                .map(|s| s.is_ssp_authorized(*addr))
+                .unwrap_or(false);
+            let cmd_clone = cmd.clone();
+            let peer = *addr;
+            tokio::spawn(async move {
+                if authorized {
                     // SSP Just Works: NoInputNoOutput (0x03), OOB=0x00, General Bonding No-MITM (0x04).
                     let mut params = Vec::with_capacity(9);
                     params.extend_from_slice(&peer.to_le_bytes());
@@ -2744,15 +2810,29 @@ async fn handle_parsed_event(
                     {
                         warn!("SSP IO_Capability_Request_Reply failed for {peer}: {e}");
                     }
-                });
-            }
+                } else {
+                    warn!(peer = %peer, "rejecting unsolicited SSP IO_Capability_Request");
+                    let mut params = Vec::with_capacity(7);
+                    params.extend_from_slice(&peer.to_le_bytes());
+                    params.push(0x18); // Pairing Not Allowed
+                    let _ = cmd_clone
+                        .send_command_complete(
+                            opcodes::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY,
+                            params,
+                        )
+                        .await;
+                }
+            });
         }
         ParsedHciEvent::UserConfirmationRequest { addr, .. } => {
-            let auto = state.read().map(|s| s.ssp_auto_just_works).unwrap_or(true);
-            if auto {
-                let cmd_clone = cmd.clone();
-                let peer = *addr;
-                tokio::spawn(async move {
+            let authorized = state
+                .read()
+                .map(|s| s.is_ssp_authorized(*addr))
+                .unwrap_or(false);
+            let cmd_clone = cmd.clone();
+            let peer = *addr;
+            tokio::spawn(async move {
+                if authorized {
                     if let Err(e) = cmd_clone
                         .send_command_complete(
                             opcodes::USER_CONFIRMATION_REQUEST_REPLY,
@@ -2762,8 +2842,16 @@ async fn handle_parsed_event(
                     {
                         warn!("SSP User_Confirmation_Request_Reply failed for {peer}: {e}");
                     }
-                });
-            }
+                } else {
+                    warn!(peer = %peer, "rejecting unsolicited SSP User_Confirmation_Request");
+                    let _ = cmd_clone
+                        .send_command_complete(
+                            opcodes::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY,
+                            peer.to_le_bytes().to_vec(),
+                        )
+                        .await;
+                }
+            });
         }
         ParsedHciEvent::LinkKeyRequest { addr } => {
             // Always reply with a stored link key during reconnection even when
@@ -2807,8 +2895,17 @@ async fn handle_parsed_event(
             key,
             key_type,
         } => {
+            let authorized = state
+                .read()
+                .map(|s| s.is_ssp_authorized(*addr))
+                .unwrap_or(false);
             if *key_type == LINK_KEY_TYPE_DEBUG_COMBINATION {
                 warn!(peer = %addr, "refusing to persist SSP Debug Combination Key (type 0x03)");
+            } else if !authorized {
+                warn!(
+                    peer = %addr,
+                    "refusing to persist unsolicited LinkKeyNotification (peer not authorized for pairing)"
+                );
             } else if let Some(ks) = keystore {
                 let local_addr = state.read().map(|s| s.local_addr).unwrap_or(BdAddr::ZERO);
                 if let Err(e) = ks.put(local_addr, *addr, *key, *key_type, None) {
@@ -2905,6 +3002,7 @@ fn spawn_peer_encryption_key_size_check(
 
         if let Some(reason) = reject_reason {
             let should_disconnect = if let Ok(mut s) = state.write() {
+                s.verified_encrypted_handles.remove(&handle);
                 s.encrypted_handles.remove(&handle)
             } else {
                 false
@@ -2919,6 +3017,10 @@ fn spawn_peer_encryption_key_size_check(
                         "failed to disconnect handle 0x{handle:04X} after peer encryption verification failure: {e}"
                     );
                 }
+            }
+        } else if let Ok(mut s) = state.write() {
+            if s.encrypted_handles.contains(&handle) {
+                s.verified_encrypted_handles.insert(handle);
             }
         }
     });

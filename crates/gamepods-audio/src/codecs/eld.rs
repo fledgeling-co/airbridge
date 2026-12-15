@@ -211,6 +211,43 @@ fn push_absolute_candidate(paths: &mut Vec<String>, candidate: &Path) {
     }
 }
 
+/// Returns bundle-local FDK-AAC dylib candidates ONLY when `exe_path` resides inside a
+/// genuine macOS `<Bundle>.app/Contents/MacOS/<binary>` layout.
+///
+/// Standalone CLI binaries (e.g. `/usr/local/bin/gamepods-core`, `/opt/homebrew/bin/gamepods-core`,
+/// or `~/Downloads/gamepods-core`) receive an empty list so automatic probing never loads
+/// unsigned dylibs from user-writable directories.
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_library_candidates(exe_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(macos_dir) = exe_path.parent() else {
+        return out;
+    };
+    if !macos_dir.is_absolute() || macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return out;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return out;
+    };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return out;
+    }
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return out;
+    };
+    if bundle_dir.extension().and_then(|e| e.to_str()) != Some("app") {
+        return out;
+    }
+    let frameworks = contents_dir.join("Frameworks");
+    for name in ["libfdk-aac.2.dylib", "libfdk-aac.dylib"] {
+        push_absolute_candidate(&mut out, &frameworks.join(name));
+    }
+    for name in ["libfdk-aac.2.dylib", "libfdk-aac.dylib"] {
+        push_absolute_candidate(&mut out, &macos_dir.join(name));
+    }
+    out
+}
+
 /// Returns the ordered list of strictly **absolute** shared-library candidate paths for the
 /// current OS. Bare relative filenames are never returned.
 pub fn candidate_library_paths(explicit_path: Option<&Path>) -> Vec<String> {
@@ -250,23 +287,14 @@ pub fn candidate_library_paths(explicit_path: Option<&Path>) -> Vec<String> {
 
     #[cfg(target_os = "macos")]
     {
-        // Only probe Team-signed bundle-local paths (never user-writable Homebrew or /usr/local/lib
-        // directories, which would allow unsigned dylib injection into a TCC-entitled macOS app).
-        // Canonicalize `current_exe()` so symlinked CLI invocations (e.g. `/usr/local/bin/gamepods`)
-        // resolve back into `.app/Contents/MacOS` and probe `.app/Contents/Frameworks`.
+        // Only probe Team-signed `.app/Contents/Frameworks` & `.app/Contents/MacOS` paths when
+        // running from an actual `.app` bundle (never user-writable Homebrew, `/usr/local/Frameworks`,
+        // or standalone CLI directories like `~/Downloads`).
         if let Ok(exe) = std::env::current_exe() {
             let exe = exe.canonicalize().unwrap_or(exe);
-            if let Some(dir) = exe.parent() {
-                if dir.is_absolute() {
-                    if let Some(contents_dir) = dir.parent() {
-                        let frameworks = contents_dir.join("Frameworks");
-                        for name in ["libfdk-aac.2.dylib", "libfdk-aac.dylib"] {
-                            push_absolute_candidate(&mut paths, &frameworks.join(name));
-                        }
-                    }
-                    for name in ["libfdk-aac.2.dylib", "libfdk-aac.dylib"] {
-                        push_absolute_candidate(&mut paths, &dir.join(name));
-                    }
+            for candidate in macos_bundle_library_candidates(&exe) {
+                if !paths.contains(&candidate) {
+                    paths.push(candidate);
                 }
             }
         }
@@ -803,6 +831,7 @@ mod tests {
     #[test]
     fn candidate_paths_are_strictly_absolute_never_bare_filenames() {
         let paths = candidate_library_paths(None);
+        #[cfg(not(target_os = "macos"))]
         assert!(!paths.is_empty());
         for p in &paths {
             assert!(
@@ -816,6 +845,33 @@ mod tests {
                     "macOS candidates must never probe user-writable Homebrew or /usr/local paths: {p}"
                 );
             }
+        }
+
+        // macOS bundle check must accept genuine `.app/Contents/MacOS/` binaries and reject
+        // standalone CLI paths (Homebrew, /usr/local/bin, Downloads, cargo target/debug/deps).
+        let app_paths = macos_bundle_library_candidates(Path::new(
+            "/Applications/GamePods.app/Contents/MacOS/gamepods-tray",
+        ));
+        assert_eq!(
+            app_paths,
+            vec![
+                "/Applications/GamePods.app/Contents/Frameworks/libfdk-aac.2.dylib",
+                "/Applications/GamePods.app/Contents/Frameworks/libfdk-aac.dylib",
+                "/Applications/GamePods.app/Contents/MacOS/libfdk-aac.2.dylib",
+                "/Applications/GamePods.app/Contents/MacOS/libfdk-aac.dylib",
+            ]
+        );
+        for non_bundle in [
+            "/opt/homebrew/bin/gamepods-core",
+            "/usr/local/bin/gamepods-core",
+            "/Users/alice/Downloads/gamepods-core",
+            "/Users/alice/Downloads/GamePods.app/MacOS/gamepods-core",
+            "/Users/alice/Contents/MacOS/gamepods-core",
+        ] {
+            assert!(
+                macos_bundle_library_candidates(Path::new(non_bundle)).is_empty(),
+                "non-bundle macOS path must not auto-probe dylibs: {non_bundle}"
+            );
         }
     }
 
@@ -848,6 +904,7 @@ mod tests {
     #[test]
     fn probe_runs_cleanly_without_panicking() {
         let avail = EldEncoder::probe();
+        #[cfg(not(target_os = "macos"))]
         assert!(!avail.searched_candidates.is_empty());
         assert_eq!(avail.available, EldEncoder::is_available());
     }

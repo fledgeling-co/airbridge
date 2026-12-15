@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Bluetooth Security Mode 4 L2CAP encryption enforcement (`gamepods-bt`):** Track verified `>= 16`-octet encrypted ACL handles in `HciHost` (closing the pre-verification `ReadEncryptionKeySize` TOCTOU window) and reject incoming/outgoing non-SDP L2CAP channels (`PSM != 0x0001`) on unencrypted links with `SECURITY_BLOCK` (`0x0003`).
+- **Fail-closed peer-scoped SSP pairing (`gamepods-bt`, `gamepods-engine`):** Default `ssp_auto_just_works` to `false`, scope SSP Just Works acceptance and `LinkKeyNotification` persistence strictly to the active pairing target (`set_ssp_pairing_target(Option<BdAddr>)`), reply negatively to unsolicited SSP requests (`0x0434` / `0x042D`), and disconnect stale non-target ACL handles before starting a fresh pair.
+- **macOS FDK-AAC bundle boundary (`gamepods-audio`):** Restrict automatic macOS FDK-AAC dynamic library probing to genuine `<Bundle>.app/Contents/MacOS/<bin>` layouts so standalone CLI binaries never probe user-writable sibling directories.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

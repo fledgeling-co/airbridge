@@ -36,7 +36,7 @@ use gamepods_bt::sdp::{
 };
 use gamepods_bt::transport::{
     BoxFuture, HciAclPacket, HciCommand, HciEvent, HciRxPacket, HciTransport, MemoryTransport,
-    MockHostTx, PacketBoundaryFlag,
+    MockControllerEndpoint, MockHostTx, PacketBoundaryFlag,
 };
 use gamepods_bt::types::{BdAddr, LinkKey};
 use gamepods_bt::usb_check::{
@@ -434,6 +434,7 @@ async fn ssp_just_works_and_atomic_keystore_persistence() {
     let ks = KeyStore::open(&keys_path).unwrap();
     let (transport, mut ctrl) = MemoryTransport::pair();
     let host = HciHost::with_timeout(transport, Some(ks.clone()), Duration::from_secs(2));
+    host.set_ssp_pairing_target(Some(peer_addr));
 
     let ctrl_task = tokio::spawn(async move {
         let mut saw_neg_reply = false;
@@ -875,6 +876,7 @@ async fn l2cap_accepts_airpods_flush_timeout_option_without_rejecting() {
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0041u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     let peer_task = tokio::spawn(async move {
         let peer_cid = 0x0077u16;
@@ -1173,6 +1175,7 @@ async fn avdtp_discover_configure_open_start_delay_report_suspend_close_and_flus
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0044u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     // Mock AirPods L2CAP + AVDTP 1.3 responder
     let observed_media_pb_flags = Arc::new(StdMutex::new(Vec::<PacketBoundaryFlag>::new()));
@@ -1519,6 +1522,7 @@ async fn avrcp_volume_notification_and_passthrough_stem_clicks() {
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0045u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     let mock_airpods = tokio::spawn(async move {
         let peer_cid = 0x0090u16;
@@ -2140,6 +2144,7 @@ async fn imu_stream_off_by_default_and_q15_devmotion6_over_mock_l2cap_1001() {
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x004Au16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     let expected_quat = Quaternion::from_euler_deg(EulerAngles {
         yaw_deg: 15.0,
@@ -3276,6 +3281,7 @@ async fn l2cap_cleans_up_channels_on_acl_disconnect_and_config_reject() {
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(1));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0051u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     // 1. Open channel, buffer a partial ACL start packet, then disconnect ACL -> ch.recv() returns None.
     let peer_task = tokio::spawn(async move {
@@ -3378,6 +3384,7 @@ async fn l2cap_cleans_up_channels_on_acl_disconnect_and_config_reject() {
     let (transport2, mut ctrl2) = MemoryTransport::pair();
     let host2 = HciHost::with_timeout(transport2, None, Duration::from_secs(1));
     let l2cap2 = L2capManager::start(host2.clone()).await.unwrap();
+    encrypt_mock_handle(&host2, &mut ctrl2, handle).await;
     let reject_task = tokio::spawn(async move {
         let peer_cid = 0x0081u16;
         let mut host_cid = 0u16;
@@ -3715,6 +3722,7 @@ async fn avrcp_skips_active_volume_notification_tx_label_across_wraparound() {
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0058u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     let mock_peer = tokio::spawn(async move {
         let peer_cid = 0x0095u16;
@@ -4463,6 +4471,7 @@ async fn bt08_l2cap_ignores_unsolicited_connection_response_and_premature_config
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0041u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
     let peer_cid = 0x0090u16;
 
     let mut sdp_server = l2cap.register_server(psm::SDP, DEFAULT_L2CAP_MTU).await;
@@ -4576,6 +4585,7 @@ async fn bt09_avdtp_shutdown_wakes_waiters_and_incoming_close_clears_media_state
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0041u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
 
     // Peer opens signaling + media channels via mock responder.
     let mut sig_server = l2cap.register_server(psm::AVDTP, DEFAULT_L2CAP_MTU).await;
@@ -4696,6 +4706,7 @@ async fn bt10_avrcp_rejected_register_notification_does_not_emit_volume_changed(
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0041u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
     let peer_cid = 0x00B0u16;
 
     let peer_task = tokio::spawn(async move {
@@ -4801,6 +4812,7 @@ async fn bt11_imu_stream_manager_bounded_other_queue_and_drop_breaks_arc_cycle()
     let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
     let l2cap = L2capManager::start(host.clone()).await.unwrap();
     let handle = 0x0041u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
     let peer_cid = 0x00C0u16;
     let mut aacp_server = l2cap.register_server(psm::AACP, DEFAULT_L2CAP_MTU).await;
 
@@ -5059,4 +5071,321 @@ async fn create_connection_recovers_from_0x0c_command_disallowed_by_cancelling_a
     assert!(saw_inquiry_cancel.load(std::sync::atomic::Ordering::SeqCst));
     ctrl_task.await.unwrap();
     host.shutdown().await;
+}
+
+/// Runs a real `HCI_Read_Encryption_Key_Size(16)` handshake over `MemoryTransport` so `host`
+/// marks `handle` as verified-encrypted (Security Mode 4) for L2CAP/AVDTP/AVRCP/IMU tests.
+async fn encrypt_mock_handle(host: &Arc<HciHost>, ctrl: &mut MockControllerEndpoint, handle: u16) {
+    let verify_fut = host.verify_encryption_strength(handle);
+    let reply_fut = async {
+        while let Some(msg) = ctrl.recv().await {
+            if let MockHostTx::Command(cmd) = msg {
+                if cmd.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    let mut ret = vec![0x00];
+                    ret.extend_from_slice(&handle.to_le_bytes());
+                    ret.push(16);
+                    ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+                        .unwrap();
+                    break;
+                }
+            }
+        }
+    };
+    let (res, ()) = tokio::join!(verify_fut, reply_fut);
+    assert_eq!(res.unwrap(), 16);
+    assert!(host.is_link_encrypted(handle));
+}
+
+#[tokio::test]
+async fn l2cap_security_mode_4_blocks_unencrypted_non_sdp_and_allows_sdp() {
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let l2cap = L2capManager::start(host.clone()).await.unwrap();
+    let handle = 0x0062u16;
+
+    let mut avctp_rx = l2cap.register_server(psm::AVCTP, DEFAULT_L2CAP_MTU).await;
+    let sdp_rx = l2cap.register_server(psm::SDP, DEFAULT_L2CAP_MTU).await;
+
+    // 1. Outbound non-SDP channel on unencrypted handle must be refused before transmitting.
+    assert!(!host.is_link_encrypted(handle));
+    let out_err = l2cap
+        .open_channel(handle, psm::AVDTP, DEFAULT_L2CAP_MTU)
+        .await
+        .err()
+        .expect("outbound AVDTP on unencrypted link must fail");
+    assert!(out_err.to_string().contains("Security Mode 4"));
+
+    // 2. Incoming non-SDP (AVCTP) on unencrypted handle must receive SECURITY_BLOCK (0x0003).
+    let mut avctp_req = Vec::new();
+    avctp_req.extend_from_slice(&psm::AVCTP.to_le_bytes());
+    avctp_req.extend_from_slice(&0x00C1u16.to_le_bytes());
+    ctrl.send_acl(wrap_l2cap_acl(
+        handle,
+        CID_SIGNALING,
+        &SignalingCommand::new(sig_codes::CONNECTION_REQUEST, 0x11, avctp_req).to_bytes(),
+    ))
+    .unwrap();
+
+    let rsp_acl = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Acl(acl)) = ctrl.recv().await {
+                return acl;
+            }
+        }
+    })
+    .await
+    .expect("expected SECURITY_BLOCK ConnectionResponse");
+    let (cid, body) = unwrap_l2cap_acl(&rsp_acl);
+    assert_eq!(cid, CID_SIGNALING);
+    let sigs = SignalingCommand::decode_all(&body).unwrap();
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].code, sig_codes::CONNECTION_RESPONSE);
+    assert_eq!(sigs[0].identifier, 0x11);
+    let result = u16::from_le_bytes([sigs[0].data[4], sigs[0].data[5]]);
+    assert_eq!(result, conn_result::SECURITY_BLOCK);
+    assert!(avctp_rx.try_recv().is_err());
+
+    // 3. Incoming SDP on the same unencrypted handle MUST still succeed per Core Spec Vol 3 Part C §5.2.2.
+    let mut sdp_req = Vec::new();
+    sdp_req.extend_from_slice(&psm::SDP.to_le_bytes());
+    sdp_req.extend_from_slice(&0x00C2u16.to_le_bytes());
+    ctrl.send_acl(wrap_l2cap_acl(
+        handle,
+        CID_SIGNALING,
+        &SignalingCommand::new(sig_codes::CONNECTION_REQUEST, 0x12, sdp_req).to_bytes(),
+    ))
+    .unwrap();
+    let sdp_rsp_acl = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Acl(acl)) = ctrl.recv().await {
+                return acl;
+            }
+        }
+    })
+    .await
+    .expect("expected SDP ConnectionResponse(Success)");
+    let (_, sdp_body) = unwrap_l2cap_acl(&sdp_rsp_acl);
+    let sdp_sigs = SignalingCommand::decode_all(&sdp_body).unwrap();
+    assert_eq!(sdp_sigs[0].code, sig_codes::CONNECTION_RESPONSE);
+    assert_eq!(
+        u16::from_le_bytes([sdp_sigs[0].data[4], sdp_sigs[0].data[5]]),
+        conn_result::SUCCESS
+    );
+    drop(sdp_rx);
+
+    // 4. Peer-initiated EncryptionChange(enabled=1) MUST NOT mark handle encrypted until
+    //    ReadEncryptionKeySize confirms >= 16 octets (no TOCTOU window).
+    let mut enc_ev = vec![0x00];
+    enc_ev.extend_from_slice(&handle.to_le_bytes());
+    enc_ev.push(0x01);
+    ctrl.send_event(HciEvent::new(events::ENCRYPTION_CHANGE, enc_ev))
+        .unwrap();
+
+    // Receive the host's ReadEncryptionKeySize command before replying — handle must still be unverified.
+    let ks_cmd = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(cmd)) = ctrl.recv().await {
+                if cmd.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    return cmd;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected ReadEncryptionKeySize command");
+    assert!(
+        !host.is_link_encrypted(handle),
+        "handle must not be considered encrypted before key size is verified"
+    );
+
+    // Reply with 16-octet key size -> handle becomes verified-encrypted and AVCTP succeeds.
+    let mut ret = vec![0x00];
+    ret.extend_from_slice(&handle.to_le_bytes());
+    ret.push(16);
+    ctrl.send_event(ev_command_complete(ks_cmd.opcode, &ret))
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !host.is_link_encrypted(handle) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("handle should become verified-encrypted after 16-byte key size");
+
+    let mut avctp_req2 = Vec::new();
+    avctp_req2.extend_from_slice(&psm::AVCTP.to_le_bytes());
+    avctp_req2.extend_from_slice(&0x00C3u16.to_le_bytes());
+    ctrl.send_acl(wrap_l2cap_acl(
+        handle,
+        CID_SIGNALING,
+        &SignalingCommand::new(sig_codes::CONNECTION_REQUEST, 0x13, avctp_req2).to_bytes(),
+    ))
+    .unwrap();
+    let avctp_rsp2 = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Acl(acl)) = ctrl.recv().await {
+                return acl;
+            }
+        }
+    })
+    .await
+    .expect("expected AVCTP ConnectionResponse(Success) once encrypted");
+    let (_, avctp_body2) = unwrap_l2cap_acl(&avctp_rsp2);
+    let avctp_sigs2 = SignalingCommand::decode_all(&avctp_body2).unwrap();
+    assert_eq!(avctp_sigs2[0].code, sig_codes::CONNECTION_RESPONSE);
+    assert_eq!(
+        u16::from_le_bytes([avctp_sigs2[0].data[4], avctp_sigs2[0].data[5]]),
+        conn_result::SUCCESS
+    );
+
+    l2cap.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn hci_ssp_defaults_disabled_rejects_unsolicited_ssp_and_protects_existing_link_keys() {
+    let keys_path = temp_keys_path("ssp_scoped_security");
+    let local_addr: BdAddr = "AA:BB:CC:DD:EE:01".parse().unwrap();
+    let peer_a: BdAddr = "11:22:33:44:55:AA".parse().unwrap();
+    let peer_b: BdAddr = "11:22:33:44:55:BB".parse().unwrap();
+    let real_key_a = LinkKey::new([0xA1; 16]);
+    let attacker_key = LinkKey::new([0xDE; 16]);
+    let real_key_b = LinkKey::new([0xB2; 16]);
+
+    let ks = KeyStore::open(&keys_path).unwrap();
+    ks.put(
+        local_addr,
+        peer_a,
+        real_key_a,
+        0x04,
+        Some("AirPods A".into()),
+    )
+    .unwrap();
+
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, Some(ks.clone()), Duration::from_secs(2));
+
+    // Read local BD_ADDR so KeyStore lookups match `local_addr`.
+    let read_fut = host.read_bd_addr();
+    let reply_fut = async {
+        while let Some(msg) = ctrl.recv().await {
+            if let MockHostTx::Command(cmd) = msg {
+                if cmd.opcode == opcodes::READ_BD_ADDR {
+                    let mut ret = vec![0x00];
+                    ret.extend_from_slice(&local_addr.to_le_bytes());
+                    ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+                        .unwrap();
+                    break;
+                }
+            }
+        }
+    };
+    let (addr_res, ()) = tokio::join!(read_fut, reply_fut);
+    assert_eq!(addr_res.unwrap(), local_addr);
+
+    // 1. By default (no pairing target armed), unsolicited SSP requests for peer_a MUST get
+    //    negative replies and LinkKeyNotification MUST NOT overwrite peer_a's stored key.
+    ctrl.send_event(HciEvent::new(
+        events::IO_CAPABILITY_REQUEST,
+        peer_a.to_le_bytes().to_vec(),
+    ))
+    .unwrap();
+    let io_neg = tokio::time::timeout(Duration::from_secs(1), ctrl.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let MockHostTx::Command(cmd) = io_neg else {
+        panic!("expected IO_CAPABILITY_REQUEST_NEGATIVE_REPLY command");
+    };
+    assert_eq!(cmd.opcode, opcodes::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY);
+    let mut ret = vec![0x00];
+    ret.extend_from_slice(&peer_a.to_le_bytes());
+    ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+        .unwrap();
+
+    let mut uc_params = peer_a.to_le_bytes().to_vec();
+    uc_params.extend_from_slice(&123_456u32.to_le_bytes());
+    ctrl.send_event(HciEvent::new(events::USER_CONFIRMATION_REQUEST, uc_params))
+        .unwrap();
+    let uc_neg = tokio::time::timeout(Duration::from_secs(1), ctrl.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let MockHostTx::Command(cmd) = uc_neg else {
+        panic!("expected USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY command");
+    };
+    assert_eq!(
+        cmd.opcode,
+        opcodes::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY
+    );
+    ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+        .unwrap();
+
+    let mut lk_notif = peer_a.to_le_bytes().to_vec();
+    lk_notif.extend_from_slice(attacker_key.as_bytes());
+    lk_notif.push(0x04);
+    ctrl.send_event(HciEvent::new(
+        events::LINK_KEY_NOTIFICATION,
+        lk_notif.clone(),
+    ))
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(ks.get(local_addr, peer_a).unwrap().key, real_key_a);
+
+    // 2. While pairing is explicitly scoped to peer_b, unsolicited SSP / LinkKeyNotification for
+    //    peer_a MUST STILL be rejected, while peer_b is accepted and persisted.
+    host.set_ssp_pairing_target(Some(peer_b));
+
+    ctrl.send_event(HciEvent::new(
+        events::IO_CAPABILITY_REQUEST,
+        peer_a.to_le_bytes().to_vec(),
+    ))
+    .unwrap();
+    let io_neg_a = tokio::time::timeout(Duration::from_secs(1), ctrl.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let MockHostTx::Command(cmd) = io_neg_a else {
+        panic!("expected negative reply for peer_a while pairing peer_b");
+    };
+    assert_eq!(cmd.opcode, opcodes::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY);
+    ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+        .unwrap();
+
+    ctrl.send_event(HciEvent::new(events::LINK_KEY_NOTIFICATION, lk_notif))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(ks.get(local_addr, peer_a).unwrap().key, real_key_a);
+
+    // Authorized peer_b succeeds:
+    ctrl.send_event(HciEvent::new(
+        events::IO_CAPABILITY_REQUEST,
+        peer_b.to_le_bytes().to_vec(),
+    ))
+    .unwrap();
+    let io_pos_b = tokio::time::timeout(Duration::from_secs(1), ctrl.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let MockHostTx::Command(cmd) = io_pos_b else {
+        panic!("expected IO_CAPABILITY_REQUEST_REPLY for authorized peer_b");
+    };
+    assert_eq!(cmd.opcode, opcodes::IO_CAPABILITY_REQUEST_REPLY);
+    let mut ret_b = vec![0x00];
+    ret_b.extend_from_slice(&peer_b.to_le_bytes());
+    ctrl.send_event(ev_command_complete(cmd.opcode, &ret_b))
+        .unwrap();
+
+    let mut lk_b = peer_b.to_le_bytes().to_vec();
+    lk_b.extend_from_slice(real_key_b.as_bytes());
+    lk_b.push(0x04);
+    ctrl.send_event(HciEvent::new(events::LINK_KEY_NOTIFICATION, lk_b))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(ks.get(local_addr, peer_b).unwrap().key, real_key_b);
+    assert_eq!(ks.get(local_addr, peer_a).unwrap().key, real_key_a);
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(keys_path.parent().unwrap());
 }

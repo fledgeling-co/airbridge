@@ -279,7 +279,7 @@ impl DirectController {
         impl SspGuard {
             fn disarm(&mut self) {
                 if self.armed {
-                    self.hci.set_ssp_auto_just_works(false);
+                    self.hci.set_ssp_pairing_target(None);
                     self.armed = false;
                 }
             }
@@ -314,6 +314,10 @@ impl DirectController {
 
         let timeout = Duration::from_secs(if pairing { 20 } else { 10 });
         if pairing {
+            // Disconnect any stale ACLs from other peers before starting fresh SSP pairing.
+            for other_handle in self.hci.other_active_handles(addr) {
+                let _ = self.hci.disconnect(other_handle, 0x13).await;
+            }
             // Clear any stale stored link key so fresh SSP pairing runs cleanly.
             let _ = self.hci.remove_peer_key(addr);
         }
@@ -321,7 +325,7 @@ impl DirectController {
             .set_incoming_adoption_policy(IncomingAdoptionPolicy::AllowList(
                 [addr].into_iter().collect(),
             ));
-        self.hci.set_ssp_auto_just_works(pairing);
+        self.hci.set_ssp_pairing_target(pairing.then_some(addr));
         let mut ssp_guard = SspGuard {
             hci: Arc::clone(&self.hci),
             armed: pairing,

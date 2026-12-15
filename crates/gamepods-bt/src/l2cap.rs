@@ -550,6 +550,9 @@ impl L2capManager {
     }
 
     /// Open an outbound L2CAP dynamic channel with a custom handshake timeout.
+    ///
+    /// Enforces Bluetooth BR/EDR Security Mode 4 (Core Spec Vol 3 Part C §5.2.2): all non-SDP
+    /// channels (`psm != psm::SDP`) require verified `>= 16`-octet baseband encryption.
     pub async fn open_channel_with_timeout(
         self: &Arc<Self>,
         handle: u16,
@@ -557,6 +560,11 @@ impl L2capManager {
         local_mtu: u16,
         timeout: Duration,
     ) -> BtResult<L2capChannel> {
+        if psm != psm::SDP && !self.hci.is_link_encrypted(handle) {
+            return Err(BtError::Protocol(format!(
+                "refusing outbound L2CAP channel for PSM 0x{psm:04X} on unencrypted handle 0x{handle:04X} (Security Mode 4)"
+            )));
+        }
         let local_cid = self.alloc_cid();
         let sig_id = self.alloc_sig_id();
         let local_mtu = local_mtu.max(48);
@@ -792,6 +800,27 @@ impl L2capManager {
         }
         let psm = u16::from_le_bytes([cmd.data[0], cmd.data[1]]);
         let remote_cid = u16::from_le_bytes([cmd.data[2], cmd.data[3]]);
+
+        if psm != psm::SDP && !self.hci.is_link_encrypted(handle) {
+            tracing::warn!(
+                handle,
+                psm = format_args!("0x{psm:04X}"),
+                remote_cid = format_args!("0x{remote_cid:04X}"),
+                "rejecting incoming L2CAP ConnectionRequest on unencrypted link (Security Mode 4)"
+            );
+            let mut rsp = Vec::with_capacity(8);
+            rsp.extend_from_slice(&0u16.to_le_bytes());
+            rsp.extend_from_slice(&remote_cid.to_le_bytes());
+            rsp.extend_from_slice(&conn_result::SECURITY_BLOCK.to_le_bytes());
+            rsp.extend_from_slice(&0u16.to_le_bytes());
+            let _ = self
+                .send_signaling(
+                    handle,
+                    SignalingCommand::new(sig_codes::CONNECTION_RESPONSE, cmd.identifier, rsp),
+                )
+                .await;
+            return;
+        }
 
         let server_info = {
             let servers = self.servers.lock().await;
