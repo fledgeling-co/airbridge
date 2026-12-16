@@ -965,7 +965,7 @@ mod tests {
             assert!(!encoder.asc_bytes().is_empty());
             let mut pcm = [0; FRAME_SAMPLES];
             for frame in 0..8 {
-                for (index, pair) in pcm.chunks_exact_mut(CHANNELS).enumerate() {
+                for (index, pair) in pcm.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
                     let t = (index + frame * FRAME_SAMPLES_PER_CHANNEL) as f32 / SAMPLE_RATE as f32;
                     pair.fill((10_000.0 * (std::f32::consts::TAU * 440.0 * t).sin()) as i16);
                 }

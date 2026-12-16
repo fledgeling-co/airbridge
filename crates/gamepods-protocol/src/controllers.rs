@@ -356,13 +356,14 @@ impl AutoPauseController {
         if matches!(
             source.source_type,
             AudioSourceType::Media | AudioSourceType::Call
-        ) && local_media_playing
-        {
+        ) {
             self.paused_at_ms = Some(now_ms);
             self.paused_reason = Some(AutoPauseReason::RemoteHandoff);
-            return AutoPauseDecision::PauseMedia {
-                reason: AutoPauseReason::RemoteHandoff,
-            };
+            if local_media_playing {
+                return AutoPauseDecision::PauseMedia {
+                    reason: AutoPauseReason::RemoteHandoff,
+                };
+            }
         }
 
         AutoPauseDecision::NoAction
@@ -1223,5 +1224,64 @@ mod tests {
         assert!(degraded.congested);
         assert_eq!(degraded.tips.len(), 4);
         assert_eq!(degraded.recommended_buffer_delta_ms, 10);
+    }
+
+    #[test]
+    fn auto_pause_remote_handoff_while_paused_clears_ear_removed_resume() {
+        let local_mac = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let phone_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let mut ctrl = AutoPauseController::new(local_mac, AutoPauseConfig::default());
+
+        // Start with both ears in, then remove one -> pauses local media (`EarRemoved`).
+        assert_eq!(
+            ctrl.on_ear_detection(
+                EarDetection {
+                    primary: EarState::InEar,
+                    secondary: EarState::InEar,
+                },
+                true,
+                1_000,
+            ),
+            AutoPauseDecision::NoAction
+        );
+        assert_eq!(
+            ctrl.on_ear_detection(
+                EarDetection {
+                    primary: EarState::InEar,
+                    secondary: EarState::OutOfEar,
+                },
+                true,
+                2_000,
+            ),
+            AutoPauseDecision::PauseMedia {
+                reason: AutoPauseReason::EarRemoved,
+            }
+        );
+
+        // Phone call hands off while local media is already paused (`local_media_playing = false`).
+        assert_eq!(
+            ctrl.on_audio_source(
+                AudioSourceInfo {
+                    mac: phone_mac,
+                    source_type: AudioSourceType::Call,
+                },
+                false,
+                4_000,
+            ),
+            AutoPauseDecision::NoAction
+        );
+
+        // Reinserting the bud within 30 s must NOT resume PC media over the phone call.
+        assert_eq!(
+            ctrl.on_ear_detection(
+                EarDetection {
+                    primary: EarState::InEar,
+                    secondary: EarState::InEar,
+                },
+                false,
+                5_000,
+            ),
+            AutoPauseDecision::NoAction
+        );
     }
 }

@@ -146,6 +146,32 @@ pub struct DirectController {
     avrcp_sessions: Arc<tokio::sync::Mutex<Vec<Arc<AvrcpSession>>>>,
     ble_reader: Option<JoinHandle<()>>,
     ble_observations: mpsc::Receiver<BleProximityObservation>,
+    cleaned_up: AtomicBool,
+}
+
+impl Drop for DirectController {
+    fn drop(&mut self) {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(reader) = self.ble_reader.take() {
+            reader.abort();
+        }
+        self.avrcp.abort();
+        self.sdp.abort();
+        let l2cap = Arc::clone(&self.l2cap);
+        let hci = Arc::clone(&self.hci);
+        let avrcp_sessions = Arc::clone(&self.avrcp_sessions);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                for session in avrcp_sessions.lock().await.drain(..) {
+                    session.shutdown().await;
+                }
+                l2cap.shutdown().await;
+                hci.shutdown().await;
+            });
+        }
+    }
 }
 
 impl DirectController {
@@ -174,6 +200,8 @@ impl DirectController {
             vendor_id: Some(adapter.vendor_id),
             product_id: Some(adapter.product_id),
             serial_number: adapter.serial_number,
+            bus_id: Some(adapter.bus_id),
+            device_address: Some(adapter.device_address),
             interface_number: Some(adapter.hci_interface),
             ..Default::default()
         })
@@ -203,8 +231,19 @@ impl DirectController {
         let mut incoming = l2cap.register_server(psm::SDP, DEFAULT_L2CAP_MTU).await;
         let sdp = tokio::spawn(async move {
             let server = SdpServer::new();
+            let permits = Arc::new(tokio::sync::Semaphore::new(8));
             while let Some(channel) = incoming.recv().await {
-                server.serve_channel(channel).await;
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    tracing::warn!(
+                        "SDP server concurrency limit reached; dropping incoming channel"
+                    );
+                    continue;
+                };
+                let srv = server.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    srv.serve_channel(channel).await;
+                });
             }
         });
         let mut incoming_avrcp = l2cap.register_server(psm::AVCTP, DEFAULT_L2CAP_MTU).await;
@@ -256,6 +295,7 @@ impl DirectController {
             avrcp_sessions,
             ble_reader,
             ble_observations,
+            cleaned_up: AtomicBool::new(false),
         })
     }
 
@@ -553,15 +593,21 @@ impl DirectController {
             }
         };
         let audio = tokio::spawn(async move {
+            // Run optional desktop microphone monitoring as a child task aborted on stream exit
+            // so dropping the caller's `MicrophoneSettings` watch sender never kills A2DP playback.
+            struct AbortOnDrop(JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _mic_guard = AbortOnDrop(tokio::spawn(microphone));
             tokio::select! {
                 () = pcm => {
                     tracing::warn!(handle, "Direct USB audio ended: PCM capture/encoder loop exited");
                 }
                 () = wait_for_disconnect(&mut events, handle, Some(&link_monitor)) => {
                     tracing::warn!(handle, "Direct USB audio ended: HCI disconnect or encryption drop");
-                }
-                () = microphone => {
-                    tracing::warn!(handle, "Direct USB audio ended: microphone monitor exited");
                 }
                 () = diag => {}
             }
@@ -576,18 +622,20 @@ impl DirectController {
             seid,
             codec,
             eld_bitrate,
-            audio,
+            audio: Some(audio),
             pacing,
             adjust_generation,
             reset_needed,
             microphone_playing,
             control,
             local_addr: self.hci.local_bd_addr(),
+            cleaned_up: AtomicBool::new(false),
         })
     }
 
-    pub async fn shutdown(self) {
-        if let Some(reader) = self.ble_reader {
+    pub async fn shutdown(mut self) {
+        self.cleaned_up.store(true, Ordering::Release);
+        if let Some(reader) = self.ble_reader.take() {
             reader.abort();
         }
         self.avrcp.abort();
@@ -742,13 +790,38 @@ pub struct DirectStream {
     seid: u8,
     codec: AudioCodec,
     pub eld_bitrate: Option<u32>,
-    audio: JoinHandle<()>,
+    audio: Option<JoinHandle<()>>,
     pacing: PacerControl,
     adjust_generation: Arc<AtomicU64>,
     reset_needed: Arc<AtomicBool>,
     microphone_playing: watch::Sender<bool>,
     control: Option<AacpLink>,
     local_addr: BdAddr,
+    cleaned_up: AtomicBool,
+}
+
+impl Drop for DirectStream {
+    fn drop(&mut self) {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(audio) = self.audio.take() {
+            audio.abort();
+        }
+        let hci = Arc::clone(&self.hci);
+        let session = Arc::clone(&self.session);
+        let seid = self.seid;
+        let handle = self.handle;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = hci.set_streaming(false).await;
+                let _ = hci.write_scan_enable(ScanEnable::PageOnly).await;
+                let _ = session.close(seid).await;
+                session.shutdown().await;
+                let _ = hci.disconnect(handle, 0x13).await;
+            });
+        }
+    }
 }
 
 struct AacpLink {
@@ -827,7 +900,7 @@ impl DirectStream {
         }
     }
     pub fn is_running(&self) -> bool {
-        !self.audio.is_finished()
+        self.audio.as_ref().is_some_and(|h| !h.is_finished())
     }
 
     pub fn delay_ms(&self) -> Option<f32> {
@@ -965,9 +1038,12 @@ impl DirectStream {
         Ok(())
     }
 
-    pub async fn stop(self, controller: &DirectController) {
-        self.audio.abort();
-        let _ = self.audio.await;
+    pub async fn stop(mut self, controller: &DirectController) {
+        self.cleaned_up.store(true, Ordering::Release);
+        if let Some(audio) = self.audio.take() {
+            audio.abort();
+            let _ = audio.await;
+        }
         let _ = controller.hci.set_streaming(false).await;
         let _ = controller.hci.write_scan_enable(ScanEnable::PageOnly).await;
         let _ = self.session.close(self.seid).await;
@@ -1592,7 +1668,7 @@ mod tests {
             .start_ping(gamepods_protocol::types::PingBudTarget::Left, 1);
         let mut ping_frame = [1000i16; FRAME_SAMPLES];
         mix_audio_overlays(&mut ping_frame, &orbit, &mixer);
-        assert!(ping_frame.chunks_exact(2).all(|lr| lr[1] == 0));
-        assert!(ping_frame.chunks_exact(2).any(|lr| lr[0] != 0));
+        assert!(ping_frame.as_chunks::<2>().0.iter().all(|lr| lr[1] == 0));
+        assert!(ping_frame.as_chunks::<2>().0.iter().any(|lr| lr[0] != 0));
     }
 }

@@ -65,7 +65,11 @@ pub mod conn_result {
     pub const PSM_NOT_SUPPORTED: u16 = 0x0002;
     pub const SECURITY_BLOCK: u16 = 0x0003;
     pub const NO_RESOURCES: u16 = 0x0004;
+    pub const INVALID_SOURCE_CID: u16 = 0x0006;
 }
+
+/// Maximum number of concurrent open or half-open L2CAP channels permitted per ACL handle.
+const MAX_CHANNELS_PER_HANDLE: usize = 32;
 
 /// L2CAP Configuration Response result codes.
 pub mod cfg_result {
@@ -801,6 +805,27 @@ impl L2capManager {
         let psm = u16::from_le_bytes([cmd.data[0], cmd.data[1]]);
         let remote_cid = u16::from_le_bytes([cmd.data[2], cmd.data[3]]);
 
+        if remote_cid < 0x0040 {
+            tracing::warn!(
+                handle,
+                psm = format_args!("0x{psm:04X}"),
+                remote_cid = format_args!("0x{remote_cid:04X}"),
+                "rejecting incoming L2CAP ConnectionRequest with invalid dynamic source CID"
+            );
+            let mut rsp = Vec::with_capacity(8);
+            rsp.extend_from_slice(&0u16.to_le_bytes());
+            rsp.extend_from_slice(&remote_cid.to_le_bytes());
+            rsp.extend_from_slice(&conn_result::INVALID_SOURCE_CID.to_le_bytes());
+            rsp.extend_from_slice(&0u16.to_le_bytes());
+            let _ = self
+                .send_signaling(
+                    handle,
+                    SignalingCommand::new(sig_codes::CONNECTION_RESPONSE, cmd.identifier, rsp),
+                )
+                .await;
+            return;
+        }
+
         if psm != psm::SDP && !self.hci.is_link_encrypted(handle) {
             tracing::warn!(
                 handle,
@@ -848,24 +873,63 @@ impl L2capManager {
             return;
         };
 
-        let local_cid = self.alloc_cid();
-        tracing::info!(
-            handle,
-            psm = format_args!("0x{psm:04X}"),
-            local_cid = format_args!("0x{local_cid:04X}"),
-            remote_cid = format_args!("0x{remote_cid:04X}"),
-            "accepting incoming L2CAP ConnectionRequest"
-        );
-        let (data_tx, data_rx) = mpsc::channel(256);
-
-        {
+        let local_cid = {
             let mut chs = self.channels.lock().await;
+            let active_for_handle = chs.keys().filter(|&&(h, _)| h == handle).count();
+            if active_for_handle >= MAX_CHANNELS_PER_HANDLE {
+                drop(chs);
+                tracing::warn!(
+                    handle,
+                    psm = format_args!("0x{psm:04X}"),
+                    remote_cid = format_args!("0x{remote_cid:04X}"),
+                    active_for_handle,
+                    "rejecting incoming L2CAP ConnectionRequest (per-handle channel limit reached)"
+                );
+                let mut rsp = Vec::with_capacity(8);
+                rsp.extend_from_slice(&0u16.to_le_bytes());
+                rsp.extend_from_slice(&remote_cid.to_le_bytes());
+                rsp.extend_from_slice(&conn_result::NO_RESOURCES.to_le_bytes());
+                rsp.extend_from_slice(&0u16.to_le_bytes());
+                let _ = self
+                    .send_signaling(
+                        handle,
+                        SignalingCommand::new(sig_codes::CONNECTION_RESPONSE, cmd.identifier, rsp),
+                    )
+                    .await;
+                return;
+            }
+            let mut candidate = self.alloc_cid();
+            let mut attempts = 0usize;
+            while chs.contains_key(&(handle, candidate)) {
+                attempts += 1;
+                if attempts > MAX_CHANNELS_PER_HANDLE + 1 {
+                    drop(chs);
+                    let mut rsp = Vec::with_capacity(8);
+                    rsp.extend_from_slice(&0u16.to_le_bytes());
+                    rsp.extend_from_slice(&remote_cid.to_le_bytes());
+                    rsp.extend_from_slice(&conn_result::NO_RESOURCES.to_le_bytes());
+                    rsp.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self
+                        .send_signaling(
+                            handle,
+                            SignalingCommand::new(
+                                sig_codes::CONNECTION_RESPONSE,
+                                cmd.identifier,
+                                rsp,
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+                candidate = self.alloc_cid();
+            }
+            let (data_tx, data_rx) = mpsc::channel(256);
             chs.insert(
-                (handle, local_cid),
+                (handle, candidate),
                 ChannelState {
                     handle,
                     psm,
-                    local_cid,
+                    local_cid: candidate,
                     remote_cid,
                     local_mtu,
                     remote_mtu: DEFAULT_L2CAP_MTU,
@@ -878,7 +942,15 @@ impl L2capManager {
                     inbound_deliver: Some(deliver_tx),
                 },
             );
-        }
+            candidate
+        };
+        tracing::info!(
+            handle,
+            psm = format_args!("0x{psm:04X}"),
+            local_cid = format_args!("0x{local_cid:04X}"),
+            remote_cid = format_args!("0x{remote_cid:04X}"),
+            "accepting incoming L2CAP ConnectionRequest"
+        );
 
         // Reply ConnectionResponse(Success).
         let mut rsp = Vec::with_capacity(8);
@@ -1262,6 +1334,39 @@ impl L2capManager {
             }
         }
     }
+
+    async fn reconcile_stale_handles(&self, reassembler: &mut L2capReassembler) {
+        let active = self.hci.active_handles();
+        let mut stale = std::collections::HashSet::<u16>::new();
+        {
+            let chs = self.channels.lock().await;
+            for &(h, _) in chs.keys() {
+                if !active.contains(&h) {
+                    stale.insert(h);
+                }
+            }
+        }
+        {
+            let pending = self.pending_conn_reqs.lock().await;
+            for &(h, _) in pending.keys() {
+                if !active.contains(&h) {
+                    stale.insert(h);
+                }
+            }
+        }
+        {
+            let locks = self.acl_tx_locks.lock().await;
+            for &h in locks.keys() {
+                if !active.contains(&h) {
+                    stale.insert(h);
+                }
+            }
+        }
+        for h in stale {
+            reassembler.clear_handle(h);
+            self.cleanup_disconnected_handle(h).await;
+        }
+    }
 }
 
 enum ChannelDelivery {
@@ -1340,7 +1445,14 @@ fn spawn_l2cap_rx_loop(
                             reassembler.clear_handle(clean_handle);
                             mgr.cleanup_disconnected_handle(clean_handle).await;
                         }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let Some(mgr) = manager.upgrade() else {
+                                break;
+                            };
+                            warn!(skipped, "L2CAP HCI event loop lagged; reconciling stale ACL handles");
+                            mgr.reconcile_stale_handles(&mut reassembler).await;
+                        }
                         Err(broadcast::error::RecvError::Closed) => {
                             events_open = false;
                         }

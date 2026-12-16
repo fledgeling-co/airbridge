@@ -327,8 +327,21 @@ pub struct AvrcpSession {
     inbound_vol_notify: Arc<Mutex<Option<PendingNotification>>>,
     /// Current local 7-bit volume (`0..=127`) returned for incoming `RegisterNotification` interim replies.
     local_volume: Arc<AtomicU8>,
-    events_rx: Mutex<Option<mpsc::UnboundedReceiver<AvrcpEvent>>>,
+    events_rx: Mutex<Option<mpsc::Receiver<AvrcpEvent>>>,
     rx_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for AvrcpSession {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.rx_task.try_lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
+        }
+        if let Ok(mut pending) = self.pending.try_lock() {
+            pending.clear();
+        }
+    }
 }
 
 impl AvrcpSession {
@@ -339,7 +352,7 @@ impl AvrcpSession {
         let outbound_vol_notify_tx = Arc::new(Mutex::new(None));
         let inbound_vol_notify = Arc::new(Mutex::new(None));
         let local_volume = Arc::new(AtomicU8::new(initial_volume_7bit & 0x7F));
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel(64);
 
         let task = spawn_avrcp_loop(
             channel.clone(),
@@ -374,15 +387,17 @@ impl AvrcpSession {
         Ok(Self::new(ch, initial_volume_7bit))
     }
 
-    /// Shut down the background AVRCP receive task.
+    /// Shut down the background AVRCP receive task and wake any pending command waiters.
     pub async fn shutdown(&self) {
         if let Some(h) = self.rx_task.lock().await.take() {
             h.abort();
         }
+        self.pending.lock().await.clear();
+        *self.outbound_vol_notify_tx.lock().await = None;
     }
 
     /// Take the stream of parsed [`AvrcpEvent`]s (`VolumeChanged`, `PassThrough`).
-    pub async fn take_event_receiver(&self) -> Option<mpsc::UnboundedReceiver<AvrcpEvent>> {
+    pub async fn take_event_receiver(&self) -> Option<mpsc::Receiver<AvrcpEvent>> {
         self.events_rx.lock().await.take()
     }
 
@@ -571,7 +586,7 @@ fn spawn_avrcp_loop(
     outbound_vol_notify_tx: Arc<Mutex<Option<u8>>>,
     inbound_vol_notify: Arc<Mutex<Option<PendingNotification>>>,
     local_volume: Arc<AtomicU8>,
-    events_tx: mpsc::UnboundedSender<AvrcpEvent>,
+    events_tx: mpsc::Sender<AvrcpEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(raw) = channel.recv().await {
@@ -619,7 +634,7 @@ fn spawn_avrcp_loop(
                     {
                         let vol = params[1] & 0x7F;
                         let interim = c == ctype::INTERIM;
-                        let _ = events_tx.send(AvrcpEvent::VolumeChanged {
+                        let _ = events_tx.try_send(AvrcpEvent::VolumeChanged {
                             volume: vol,
                             normalized: avrcp_volume_to_normalized(vol),
                             interim,
@@ -670,12 +685,12 @@ async fn handle_incoming_avrcp_command(
     msg: &ParsedAvrcpMessage,
     inbound_vol_notify: &Arc<Mutex<Option<PendingNotification>>>,
     local_volume: &Arc<AtomicU8>,
-    events_tx: &mpsc::UnboundedSender<AvrcpEvent>,
+    events_tx: &mpsc::Sender<AvrcpEvent>,
 ) -> Vec<u8> {
     match msg {
         ParsedAvrcpMessage::PassThrough { op, state, .. } => {
             trace!(?op, ?state, "received AVRCP PassThrough key event");
-            let _ = events_tx.send(AvrcpEvent::PassThrough {
+            let _ = events_tx.try_send(AvrcpEvent::PassThrough {
                 op: *op,
                 state: *state,
             });
@@ -715,7 +730,7 @@ async fn handle_incoming_avrcp_command(
             if let Some(&raw_vol) = params.first() {
                 let vol = raw_vol & 0x7F;
                 local_volume.store(vol, Ordering::Relaxed);
-                let _ = events_tx.send(AvrcpEvent::VolumeChanged {
+                let _ = events_tx.try_send(AvrcpEvent::VolumeChanged {
                     volume: vol,
                     normalized: avrcp_volume_to_normalized(vol),
                     interim: false,

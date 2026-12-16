@@ -271,6 +271,12 @@ impl FramePacer {
     /// If `observed_ms` triggers the adjuster's `500 ms` sanity cap (`recommend_flush`), the
     /// capture ring is immediately flushed to prevent runaway audio lag.
     pub fn update_buffer_adjuster(&mut self, observed_ms: f32, now: Instant) -> BufferAdjustment {
+        let control_target = self.control.target_ms();
+        if control_target.is_finite()
+            && (control_target - self.adjuster.final_target_ms()).abs() > 0.01
+        {
+            self.adjuster.set_target_ms(control_target, observed_ms);
+        }
         let now_ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
         let adj = self.adjuster.update(observed_ms, now_ms);
         self.current_action = adj.action;
@@ -281,9 +287,10 @@ impl FramePacer {
         adj
     }
 
-    /// Re-targets the underlying [`BufferAdjuster`] (e.g. switching Gaming 30 ms <-> Eco 120 ms).
+    /// Re-targets the underlying [`BufferAdjuster`] (e.g. switching Gaming 30 ms <-> Eco 150 ms).
     pub fn set_target_latency_ms(&mut self, target_ms: f32, current_ms: f32) {
         self.adjuster.set_target_ms(target_ms, current_ms);
+        self.control.set_target_ms(self.adjuster.final_target_ms());
     }
 
     /// Overrides the active [`PaceAction`] directly (useful in tests or external controllers).
@@ -855,5 +862,20 @@ mod tests {
             other => panic!("expected silence frame, got {other:?}"),
         }
         assert_eq!(pacer.next_deadline(), t0 + Duration::from_millis(20));
+    }
+
+    #[test]
+    fn pacer_control_and_frame_pacer_target_ms_stay_in_sync() {
+        let (_tx, rx) = AudioRingBuffer::with_duration_ms(100);
+        let t0 = Instant::now();
+        let mut pacer =
+            FramePacer::new_at(rx, BufferAdjuster::default(), PacerConfig::default(), t0);
+
+        pacer.set_target_latency_ms(120.0, 120.0);
+        assert!((pacer.control().target_ms() - 120.0).abs() < 0.01);
+
+        pacer.control().set_target_ms(60.0);
+        let adj = pacer.update_buffer_adjuster(60.0, t0 + Duration::from_millis(50));
+        assert!((adj.active_target_ms - 60.0).abs() < 0.01);
     }
 }

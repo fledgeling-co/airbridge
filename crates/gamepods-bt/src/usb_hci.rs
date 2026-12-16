@@ -226,6 +226,10 @@ pub struct UsbHciConfig {
     pub product_id: Option<u16>,
     /// Optional USB Serial Number filter.
     pub serial_number: Option<String>,
+    /// Optional USB bus identifier filter (disambiguates identical VID:PID dongles without unique serials).
+    pub bus_id: Option<String>,
+    /// Optional USB device address filter on `bus_id`.
+    pub device_address: Option<u8>,
     /// Override Barrot trailing-byte trim quirk (`None` = auto-detect from VID:PID).
     pub force_barrot_trim: Option<bool>,
     /// Optional explicit interface number (`None` = auto-detect `E0:01:01` or `0`).
@@ -323,9 +327,16 @@ impl UsbHciTransport {
             .map_err(|e| BtError::Usb(format!("open Bulk OUT 0x{:02X}: {e}", eps.bulk_out_addr)))?;
 
         let (rx_tx, rx_rx) = mpsc::channel::<HciRxPacket>(512);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-        let intr_task = spawn_interrupt_event_reader(intr_in, rx_tx.clone(), barrot_trim);
-        let bulk_task = spawn_bulk_acl_reader(bulk_in, rx_tx);
+        let intr_task = spawn_interrupt_event_reader(
+            intr_in,
+            rx_tx.clone(),
+            barrot_trim,
+            shutdown_tx.clone(),
+            shutdown_rx.clone(),
+        );
+        let bulk_task = spawn_bulk_acl_reader(bulk_in, rx_tx, shutdown_tx, shutdown_rx);
 
         let name = snapshot
             .product
@@ -507,6 +518,16 @@ fn matches_config(dev: &nusb::DeviceInfo, cfg: &UsbHciConfig) -> bool {
             return false;
         }
     }
+    if let Some(ref bus_id) = cfg.bus_id {
+        if dev.bus_id() != bus_id.as_str() {
+            return false;
+        }
+    }
+    if let Some(addr) = cfg.device_address {
+        if dev.device_address() != addr {
+            return false;
+        }
+    }
     if cfg.vendor_id.is_some() && cfg.product_id.is_some() {
         return true;
     }
@@ -600,6 +621,8 @@ fn spawn_interrupt_event_reader(
     mut ep: Endpoint<Interrupt, In>,
     tx: mpsc::Sender<HciRxPacket>,
     barrot_trim: bool,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let req_len = interrupt_in_buffer_size(ep.max_packet_size());
@@ -611,13 +634,24 @@ fn spawn_interrupt_event_reader(
         }
 
         loop {
-            let completion = ep.next_complete().await;
+            let completion = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        ep.cancel_all();
+                        return;
+                    }
+                    continue;
+                }
+                c = ep.next_complete() => c,
+            };
             match completion.status {
                 Ok(()) => {
                     consecutive_errors = 0;
                     let bytes = &completion.buffer[..completion.actual_len];
                     for ev in reassembler.push_transfer(bytes) {
                         if tx.send(HciRxPacket::Event(ev)).await.is_err() {
+                            let _ = shutdown_tx.send(true);
                             return;
                         }
                     }
@@ -628,19 +662,45 @@ fn spawn_interrupt_event_reader(
                 }
                 Err(TransferError::Disconnected | TransferError::Cancelled) => {
                     debug!("USB HCI Interrupt IN reader stopping (disconnected/cancelled)");
+                    let _ = shutdown_tx.send(true);
                     return;
                 }
                 Err(TransferError::Stall) => {
-                    consecutive_errors = 0;
-                    warn!("USB HCI Interrupt IN stalled; clearing halt");
-                    ep.cancel_all();
-                    while ep.pending() > 0 {
-                        let _ = ep.next_complete().await;
-                    }
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     reassembler.clear();
-                    if ep.clear_halt().await.is_err() {
+                    if consecutive_errors >= USB_IN_MAX_CONSECUTIVE_ERRORS {
+                        warn!(
+                            consecutive_errors,
+                            "USB HCI Interrupt IN reached max consecutive stalls; stopping reader"
+                        );
+                        ep.cancel_all();
+                        let _ = shutdown_tx.send(true);
                         return;
                     }
+                    warn!(
+                        consecutive_errors,
+                        "USB HCI Interrupt IN stalled; clearing halt"
+                    );
+                    ep.cancel_all();
+                    while ep.pending() > 0 {
+                        if tokio::time::timeout(BULK_OUT_CANCEL_DRAIN_TIMEOUT, ep.next_complete())
+                            .await
+                            .is_err()
+                        {
+                            warn!("USB HCI Interrupt IN timed out draining cancelled transfers after stall");
+                            let _ = shutdown_tx.send(true);
+                            return;
+                        }
+                    }
+                    if ep.clear_halt().await.is_err() {
+                        let _ = shutdown_tx.send(true);
+                        return;
+                    }
+                    let shift = (consecutive_errors - 1).min(5);
+                    let backoff = USB_IN_ERROR_BACKOFF_INITIAL
+                        .saturating_mul(1u32 << shift)
+                        .min(USB_IN_ERROR_BACKOFF_MAX);
+                    tokio::time::sleep(backoff).await;
                     while ep.pending() < 4 {
                         ep.submit(Buffer::new(req_len));
                     }
@@ -654,6 +714,7 @@ fn spawn_interrupt_event_reader(
                             "USB HCI Interrupt IN reached max consecutive errors ({e}); stopping reader"
                         );
                         ep.cancel_all();
+                        let _ = shutdown_tx.send(true);
                         return;
                     }
                     let shift = (consecutive_errors - 1).min(5);
@@ -679,6 +740,8 @@ fn spawn_interrupt_event_reader(
 fn spawn_bulk_acl_reader(
     mut ep: Endpoint<Bulk, In>,
     tx: mpsc::Sender<HciRxPacket>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let req_len = aligned_in_buffer_size(ep.max_packet_size(), 2048);
@@ -690,13 +753,24 @@ fn spawn_bulk_acl_reader(
         }
 
         loop {
-            let completion = ep.next_complete().await;
+            let completion = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        ep.cancel_all();
+                        return;
+                    }
+                    continue;
+                }
+                c = ep.next_complete() => c,
+            };
             match completion.status {
                 Ok(()) => {
                     consecutive_errors = 0;
                     let bytes = &completion.buffer[..completion.actual_len];
                     for acl in reassembler.push_transfer(bytes) {
                         if tx.send(HciRxPacket::Acl(acl)).await.is_err() {
+                            let _ = shutdown_tx.send(true);
                             return;
                         }
                     }
@@ -707,19 +781,42 @@ fn spawn_bulk_acl_reader(
                 }
                 Err(TransferError::Disconnected | TransferError::Cancelled) => {
                     debug!("USB HCI Bulk IN reader stopping (disconnected/cancelled)");
+                    let _ = shutdown_tx.send(true);
                     return;
                 }
                 Err(TransferError::Stall) => {
-                    consecutive_errors = 0;
-                    warn!("USB HCI Bulk IN stalled; clearing halt");
-                    ep.cancel_all();
-                    while ep.pending() > 0 {
-                        let _ = ep.next_complete().await;
-                    }
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     reassembler.clear();
-                    if ep.clear_halt().await.is_err() {
+                    if consecutive_errors >= USB_IN_MAX_CONSECUTIVE_ERRORS {
+                        warn!(
+                            consecutive_errors,
+                            "USB HCI Bulk IN reached max consecutive stalls; stopping reader"
+                        );
+                        ep.cancel_all();
+                        let _ = shutdown_tx.send(true);
                         return;
                     }
+                    warn!(consecutive_errors, "USB HCI Bulk IN stalled; clearing halt");
+                    ep.cancel_all();
+                    while ep.pending() > 0 {
+                        if tokio::time::timeout(BULK_OUT_CANCEL_DRAIN_TIMEOUT, ep.next_complete())
+                            .await
+                            .is_err()
+                        {
+                            warn!("USB HCI Bulk IN timed out draining cancelled transfers after stall");
+                            let _ = shutdown_tx.send(true);
+                            return;
+                        }
+                    }
+                    if ep.clear_halt().await.is_err() {
+                        let _ = shutdown_tx.send(true);
+                        return;
+                    }
+                    let shift = (consecutive_errors - 1).min(5);
+                    let backoff = USB_IN_ERROR_BACKOFF_INITIAL
+                        .saturating_mul(1u32 << shift)
+                        .min(USB_IN_ERROR_BACKOFF_MAX);
+                    tokio::time::sleep(backoff).await;
                     while ep.pending() < 4 {
                         ep.submit(Buffer::new(req_len));
                     }
@@ -733,6 +830,7 @@ fn spawn_bulk_acl_reader(
                             "USB HCI Bulk IN reached max consecutive errors ({e}); stopping reader"
                         );
                         ep.cancel_all();
+                        let _ = shutdown_tx.send(true);
                         return;
                     }
                     let shift = (consecutive_errors - 1).min(5);

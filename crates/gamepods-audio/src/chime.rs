@@ -50,28 +50,30 @@ pub enum EarCueKind {
 /// - `target == PingTarget::Right`: EVERY left-channel sample is strictly `0`.
 /// - `escalation_step` (`0..=4`) smoothly ramps peak amplitude from `0.24` (ear-safe initial
 ///   beep) up to `0.88` (high-audibility room locate chime across `2.6 / 3.9 / 5.2 kHz` harmonics).
-pub fn generate_ping_chime(target: PingTarget, escalation_step: u8) -> Vec<i16> {
-    let step = escalation_step.min(MAX_PING_ESCALATION_STEP) as f64;
-    let peak_amp = 0.24 + (0.88 - 0.24) * (step / MAX_PING_ESCALATION_STEP as f64);
+const PING_CYCLE_FRAMES: usize = (0.60 * SAMPLE_RATE as f64) as usize;
+const PING_PULSE_LEN: usize = (0.070 * SAMPLE_RATE as f64) as usize;
+const PING_PULSE_STARTS: [usize; 3] = [
+    0usize,
+    (0.115 * SAMPLE_RATE as f64) as usize,
+    (0.230 * SAMPLE_RATE as f64) as usize,
+];
+const PING_PULSE_BASE_HZ: [f64; 3] = [2637.0_f64, 3136.0_f64, 3520.0_f64];
 
-    let sr = SAMPLE_RATE as f64;
-    let total_frames = (0.60 * sr) as usize; // 600 ms cycle (3 crisp 70 ms chirps + pauses)
-    let mut pcm = vec![0i16; total_frames * CHANNELS];
-
-    let pulse_len = (0.070 * sr) as usize; // 70 ms per ping burst
-    let pulse_starts = [0usize, (0.115 * sr) as usize, (0.230 * sr) as usize];
-    let pulse_base_hz = [2637.0_f64, 3136.0_f64, 3520.0_f64]; // E7 -> G7 -> A7 locate triad
-
-    for (&start, &f0) in pulse_starts.iter().zip(&pulse_base_hz) {
-        let f1 = f0 * 1.12; // Slight upward shimmer improves room localization
-        for i in 0..pulse_len {
-            let idx = start + i;
-            if idx >= total_frames {
-                break;
-            }
-            let u = i as f64 / pulse_len as f64;
+#[inline]
+fn ping_chime_stereo_frame(
+    frame_idx: usize,
+    target: PingTarget,
+    escalation_step: u8,
+) -> (i16, i16) {
+    for (&start, &f0) in PING_PULSE_STARTS.iter().zip(&PING_PULSE_BASE_HZ) {
+        if frame_idx >= start && frame_idx < start + PING_PULSE_LEN {
+            let step = escalation_step.min(MAX_PING_ESCALATION_STEP) as f64;
+            let peak_amp = 0.24 + (0.88 - 0.24) * (step / MAX_PING_ESCALATION_STEP as f64);
+            let sr = SAMPLE_RATE as f64;
+            let i = frame_idx - start;
+            let f1 = f0 * 1.12;
+            let u = i as f64 / PING_PULSE_LEN as f64;
             let t = i as f64 / sr;
-            // Smooth Hann attack/release envelope (zero clicks).
             let env = if u < 0.12 {
                 0.5 * (1.0 - (PI * u / 0.12).cos())
             } else if u > 0.72 {
@@ -86,24 +88,23 @@ pub fn generate_ping_chime(target: PingTarget, escalation_step: u8) -> Vec<i16> 
                     + 0.22 * (1.5 * inst_phase).sin()
                     + 0.10 * (2.0 * inst_phase).sin());
             let q = f32_to_i16(sample as f32);
-
-            match target {
-                PingTarget::Left => {
-                    pcm[idx * CHANNELS] = q;
-                    pcm[idx * CHANNELS + 1] = 0;
-                }
-                PingTarget::Right => {
-                    pcm[idx * CHANNELS] = 0;
-                    pcm[idx * CHANNELS + 1] = q;
-                }
-                PingTarget::Both => {
-                    pcm[idx * CHANNELS] = q;
-                    pcm[idx * CHANNELS + 1] = q;
-                }
-            }
+            return match target {
+                PingTarget::Left => (q, 0),
+                PingTarget::Right => (0, q),
+                PingTarget::Both => (q, q),
+            };
         }
     }
+    (0, 0)
+}
 
+pub fn generate_ping_chime(target: PingTarget, escalation_step: u8) -> Vec<i16> {
+    let mut pcm = vec![0i16; PING_CYCLE_FRAMES * CHANNELS];
+    for frame_idx in 0..PING_CYCLE_FRAMES {
+        let (l, r) = ping_chime_stereo_frame(frame_idx, target, escalation_step);
+        pcm[frame_idx * CHANNELS] = l;
+        pcm[frame_idx * CHANNELS + 1] = r;
+    }
     pcm
 }
 
@@ -142,14 +143,16 @@ pub fn generate_ear_cue(kind: EarCueKind) -> [i16; EAR_CUE_SAMPLES] {
 }
 
 /// Stateful streaming generator for an escalating "Ping My Bud" locate session.
+///
+/// Synthesizes frames incrementally with zero heap allocations so it is safe to call from
+/// real-time audio callbacks.
 #[derive(Debug, Clone)]
 pub struct PingSession {
     target: PingTarget,
     escalation_step: u8,
     max_cycles: u8,
     cycles_emitted: u8,
-    current_cycle: Vec<i16>,
-    cursor: usize,
+    frame_in_cycle: usize,
     active: bool,
 }
 
@@ -157,14 +160,12 @@ impl PingSession {
     /// Starts a new escalating ping session (default `5` cycles, ~`3.0 s` total).
     pub fn start(target: PingTarget, max_cycles: u8) -> Self {
         let max_c = max_cycles.max(1);
-        let first = generate_ping_chime(target, 0);
         Self {
             target,
             escalation_step: 0,
             max_cycles: max_c,
             cycles_emitted: 0,
-            current_cycle: first,
-            cursor: 0,
+            frame_in_cycle: 0,
             active: true,
         }
     }
@@ -185,7 +186,7 @@ impl PingSession {
         self.active = false;
     }
 
-    /// Writes the next `10 ms` (`FRAME_SAMPLES`) ping slice into `out`.
+    /// Writes the next `10 ms` (`FRAME_SAMPLES`) ping slice into `out` without allocating.
     /// Returns `true` if audio was rendered, or `false` once the session finishes.
     pub fn next_frame(&mut self, out: &mut [i16; FRAME_SAMPLES]) -> bool {
         if !self.active {
@@ -193,28 +194,33 @@ impl PingSession {
             return false;
         }
 
-        let mut written = 0;
-        while written < FRAME_SAMPLES {
-            if self.cursor >= self.current_cycle.len() {
+        let frames_per_chunk = FRAME_SAMPLES / CHANNELS;
+        let mut rendered_any = false;
+        for f in 0..frames_per_chunk {
+            if self.frame_in_cycle >= PING_CYCLE_FRAMES {
                 self.cycles_emitted += 1;
                 if self.cycles_emitted >= self.max_cycles {
                     self.active = false;
-                    out[written..].fill(0);
-                    return written > 0;
+                    out[f * CHANNELS..].fill(0);
+                    return rendered_any;
                 }
                 self.escalation_step = (self.escalation_step + 1).min(MAX_PING_ESCALATION_STEP);
-                self.current_cycle = generate_ping_chime(self.target, self.escalation_step);
-                self.cursor = 0;
+                self.frame_in_cycle = 0;
             }
 
-            let avail = self.current_cycle.len() - self.cursor;
-            let take = avail.min(FRAME_SAMPLES - written);
-            out[written..written + take]
-                .copy_from_slice(&self.current_cycle[self.cursor..self.cursor + take]);
-            self.cursor += take;
-            written += take;
+            let (l, r) =
+                ping_chime_stereo_frame(self.frame_in_cycle, self.target, self.escalation_step);
+            out[f * CHANNELS] = l;
+            out[f * CHANNELS + 1] = r;
+            self.frame_in_cycle += 1;
+            rendered_any = true;
         }
-        true
+
+        if self.frame_in_cycle >= PING_CYCLE_FRAMES && self.cycles_emitted + 1 >= self.max_cycles {
+            self.cycles_emitted += 1;
+            self.active = false;
+        }
+        rendered_any
     }
 }
 
@@ -408,7 +414,9 @@ mod tests {
     use super::*;
 
     fn peak_abs(pcm: &[i16], ch: usize) -> i16 {
-        pcm.chunks_exact(CHANNELS)
+        pcm.as_chunks::<CHANNELS>()
+            .0
+            .iter()
             .map(|pair| pair[ch].saturating_abs())
             .max()
             .unwrap_or(0)
@@ -497,7 +505,7 @@ mod tests {
         for tick in 0..105 {
             orbit.next_frame(&mut frame);
             if tick >= 95 {
-                for lr in frame.chunks_exact(CHANNELS) {
+                for lr in frame.as_chunks::<CHANNELS>().0 {
                     right_quarter_l += (lr[0] as f64).powi(2);
                     right_quarter_r += (lr[1] as f64).powi(2);
                 }
@@ -514,7 +522,7 @@ mod tests {
         for tick in 105..305 {
             orbit.next_frame(&mut frame);
             if tick >= 295 {
-                for lr in frame.chunks_exact(CHANNELS) {
+                for lr in frame.as_chunks::<CHANNELS>().0 {
                     left_quarter_l += (lr[0] as f64).powi(2);
                     left_quarter_r += (lr[1] as f64).powi(2);
                 }

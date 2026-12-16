@@ -156,8 +156,8 @@ impl SystemDsp {
                 let app_mixer_ctrl = controls.app_mixer.clone();
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                 let mut applied_mix_version = app_mixer_ctrl.topology_version();
-                let main_consumer_slot: Arc<Mutex<Option<AudioConsumer>>> =
-                    Arc::new(Mutex::new(Some(consumer)));
+                let main_consumer_slot: Arc<Mutex<Option<(AudioConsumer, bool)>>> =
+                    Arc::new(Mutex::new(Some((consumer, false))));
                 let app_channels_slot: Arc<Mutex<Vec<LiveAppChannel>>> =
                     Arc::new(Mutex::new(Vec::new()));
                 #[cfg(target_os = "macos")]
@@ -174,18 +174,21 @@ impl SystemDsp {
                     caps
                 };
 
+                let spatial_ctrl = controls.spatial.clone();
                 let mut eq = ParametricEq::with_control(SAMPLE_RATE, controls.eq);
                 let mut spatial = BinauralSpatializer::with_control(SAMPLE_RATE, controls.spatial);
                 let mut sidetone =
                     SidetoneAndDuckProcessor::with_control(SAMPLE_RATE, controls.sidetone);
                 let balance_bits = controls.balance;
+                let mut smooth_bal_l = 1.0f32;
+                let mut smooth_bal_r = 1.0f32;
+                let bal_slew = 1.0 - (-1.0 / (0.005 * SAMPLE_RATE as f32)).exp();
                 let chime_mixer = controls.chime_mixer;
                 let orbit_session = controls.orbit_session;
                 let mic_slot = controls.mic_consumer;
                 let main_slot_cb = Arc::clone(&main_consumer_slot);
                 let app_slot_cb = Arc::clone(&app_channels_slot);
                 let preroll = preroll_ms * SAMPLE_RATE as usize / 1000 * CHANNELS;
-                let mut primed = false;
                 let mut scratch: Vec<i16> = Vec::with_capacity(4096 * CHANNELS);
                 let mut app_scratch: Vec<i16> = Vec::with_capacity(4096 * CHANNELS);
                 let mut mic_scratch: Vec<i16> = Vec::with_capacity(4096 * CHANNELS);
@@ -203,20 +206,20 @@ impl SystemDsp {
                     let buf = &mut scratch[..wanted];
                     let mut got_main = false;
                     if let Ok(mut main_guard) = main_slot_cb.try_lock() {
-                        if let Some(consumer) = main_guard.as_mut() {
-                            if !primed {
+                        if let Some((consumer, primed)) = main_guard.as_mut() {
+                            if !*primed {
                                 if consumer.available_samples() < preroll {
                                     buf.fill(0);
                                 } else {
-                                    primed = true;
+                                    *primed = true;
                                 }
                             }
-                            if primed {
+                            if *primed {
                                 let got = consumer.pop_up_to(buf);
                                 if got < wanted {
                                     buf[got..].fill(0);
                                     if got == 0 {
-                                        primed = false;
+                                        *primed = false;
                                     }
                                 }
                                 let excess = consumer.available_samples().saturating_sub(preroll * 3);
@@ -280,7 +283,43 @@ impl SystemDsp {
                         (read > 0).then_some(&mic_scratch[..wanted])
                     });
                     sidetone.process_i16_in_place_with_mic(buf, mic_slice);
-                    apply_stereo_balance(buf, f32::from_bits(balance_bits.load(Ordering::Relaxed)));
+                    // Only apply `controls.balance` when `SpatialControl` is not already applying
+                    // balance, and slew per sample to avoid double-attenuation and zipper noise.
+                    let raw_bal = f32::from_bits(balance_bits.load(Ordering::Relaxed));
+                    let effective_bal =
+                        if spatial_ctrl.balance().abs() <= 1e-4 && raw_bal.is_finite() {
+                            raw_bal.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    let (target_l, target_r) = if effective_bal > 0.0 {
+                        (1.0 - effective_bal, 1.0)
+                    } else if effective_bal < 0.0 {
+                        (1.0, 1.0 + effective_bal)
+                    } else {
+                        (1.0, 1.0)
+                    };
+                    if (target_l - 1.0).abs() > 1e-4
+                        || (target_r - 1.0).abs() > 1e-4
+                        || (smooth_bal_l - 1.0).abs() > 1e-4
+                        || (smooth_bal_r - 1.0).abs() > 1e-4
+                    {
+                        for pair in buf.as_chunks_mut::<CHANNELS>().0 {
+                            smooth_bal_l += (target_l - smooth_bal_l) * bal_slew;
+                            smooth_bal_r += (target_r - smooth_bal_r) * bal_slew;
+                            pair[0] = (f32::from(pair[0]) * smooth_bal_l)
+                                .round()
+                                .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                                as i16;
+                            pair[1] = (f32::from(pair[1]) * smooth_bal_r)
+                                .round()
+                                .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                                as i16;
+                        }
+                    } else {
+                        smooth_bal_l = 1.0;
+                        smooth_bal_r = 1.0;
+                    }
 
                     // Mix optional Orbit 360° spatial preview and Ping My Bud chimes.
                     let mut written = 0usize;
@@ -428,7 +467,7 @@ impl SystemDsp {
                                         Ok(_) => {
                                             capture = Box::new(next_main);
                                             if let Ok(mut g) = main_consumer_slot.lock() {
-                                                *g = Some(new_cons);
+                                                *g = Some((new_cons, false));
                                             }
                                         }
                                         Err(error) => {
@@ -846,7 +885,7 @@ pub fn apply_stereo_balance(pcm: &mut [i16], balance: f32) {
     }
     let left_gain = if b > 0.0 { 1.0 - b } else { 1.0 };
     let right_gain = if b < 0.0 { 1.0 + b } else { 1.0 };
-    for frame in pcm.chunks_exact_mut(CHANNELS) {
+    for frame in pcm.as_chunks_mut::<CHANNELS>().0 {
         frame[0] = (f32::from(frame[0]) * left_gain)
             .round()
             .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;

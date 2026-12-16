@@ -57,16 +57,16 @@ pub mod control_selector {
     pub const GAME_MODE_JITTER: u8 = 0x0B;
     /// Listening mode (Off / ANC / Transparency / Adaptive).
     pub const LISTENING_MODE: u8 = 0x0D;
-    /// Allow switching listening mode to Off (`0x1A`).
-    pub const ALLOW_OFF_MODE: u8 = 0x1A;
-    /// Personalized Volume toggle (`0x20`).
-    pub const PERSONALIZED_VOLUME: u8 = 0x20;
-    /// Loud Sound Reduction toggle (`0x26`).
-    pub const LOUD_SOUND_REDUCTION: u8 = 0x26;
+    /// Personalized Volume / Adaptive Volume toggle (`0x26`).
+    pub const PERSONALIZED_VOLUME: u8 = 0x26;
     /// Conversation Awareness toggle (`0x28`).
     pub const CONVERSATION_AWARENESS: u8 = 0x28;
     /// Adaptive Audio noise level (`0x2E`, `0..=100`).
     pub const ADAPTIVE_NOISE_LEVEL: u8 = 0x2E;
+    /// Allow switching listening mode to Off (`0x34`).
+    pub const ALLOW_OFF_MODE: u8 = 0x34;
+    /// Loud Sound Reduction / PPE hearing protection toggle (`0x37`).
+    pub const LOUD_SOUND_REDUCTION: u8 = 0x37;
 }
 
 /// Active noise control / listening mode supported by AirPods.
@@ -996,8 +996,9 @@ impl AacpFrame {
                 let mut buf = Vec::with_capacity(64);
                 buf.extend_from_slice(&AACP_HEADER);
                 buf.extend_from_slice(&opcode::DEVICE_INFO.to_le_bytes());
-                // Reserved 2-byte header followed by null-terminated UTF-8 string slots.
-                buf.extend_from_slice(&[0x00, 0x00]);
+                // AirPods 0x001D DeviceInfo carries a 5-byte header after the opcode
+                // (strings start at packet offset 11), followed by NUL-terminated UTF-8 slots.
+                buf.extend_from_slice(&[0x00; 5]);
                 let slots = [
                     info.name.as_deref(),
                     info.model_number.as_deref(),
@@ -1338,35 +1339,34 @@ fn encode_control_frame(selector: u8, values: [u8; 4]) -> Vec<u8> {
 }
 
 fn decode_device_info(payload: &[u8]) -> Result<DeviceInfo, ProtocolError> {
-    if payload.len() < 2 {
+    if payload.len() < 5 {
         return Err(ProtocolError::FrameTooShort {
-            expected: 8,
+            expected: 11,
             actual: 6 + payload.len(),
         });
     }
-    let body = &payload[2..];
-    let mut parts: Vec<Option<String>> = Vec::new();
-    for slice in body.split(|&b| b == 0x00) {
-        if slice.is_empty() {
-            parts.push(None);
-        } else {
+    let body = &payload[5..];
+    let mut parts: [Option<String>; 9] = std::array::from_fn(|_| None);
+    for (dst, slice) in parts.iter_mut().zip(body.split(|&b| b == 0x00).take(9)) {
+        if !slice.is_empty() {
             let text = std::str::from_utf8(slice).map_err(|_| ProtocolError::MalformedUtf8)?;
-            parts.push(Some(text.to_owned()));
+            *dst = Some(text.to_owned());
         }
     }
 
-    let get = |idx: usize| -> Option<String> { parts.get(idx).cloned().flatten() };
+    let [name, model_number, manufacturer, serial_number, firmware_version, hardware_version, left_serial, right_serial, case_firmware] =
+        parts;
 
     Ok(DeviceInfo {
-        name: get(0),
-        model_number: get(1),
-        manufacturer: get(2),
-        serial_number: get(3),
-        firmware_version: get(4),
-        hardware_version: get(5),
-        left_serial: get(6),
-        right_serial: get(7),
-        case_firmware: get(8),
+        name,
+        model_number,
+        manufacturer,
+        serial_number,
+        firmware_version,
+        hardware_version,
+        left_serial,
+        right_serial,
+        case_firmware,
     })
 }
 
@@ -1495,15 +1495,15 @@ mod tests {
             assert_eq!(AacpFrame::decode(&encoded).unwrap(), frame);
         }
 
-        // Verify selector bytes match Apple AACP control selectors.
+        // Verify selector bytes match canonical Apple AACP control selectors.
         assert_eq!(
             AacpFrame::set_conversation_awareness(true).encode()[6],
             0x28
         );
         assert_eq!(AacpFrame::set_adaptive_noise_level(40).encode()[6], 0x2E);
-        assert_eq!(AacpFrame::set_personalized_volume(true).encode()[6], 0x20);
-        assert_eq!(AacpFrame::set_loud_sound_reduction(true).encode()[6], 0x26);
-        assert_eq!(AacpFrame::set_allow_off_mode(true).encode()[6], 0x1A);
+        assert_eq!(AacpFrame::set_personalized_volume(true).encode()[6], 0x26);
+        assert_eq!(AacpFrame::set_loud_sound_reduction(true).encode()[6], 0x37);
+        assert_eq!(AacpFrame::set_allow_off_mode(true).encode()[6], 0x34);
 
         // Adaptive noise level > 100 rejected on decode.
         let mut bad_adaptive = AacpFrame::set_adaptive_noise_level(50).encode();

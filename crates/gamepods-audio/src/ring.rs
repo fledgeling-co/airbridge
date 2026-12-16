@@ -103,7 +103,7 @@ impl AudioRingBuffer {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(capacity_samples: usize) -> (AudioProducer, AudioConsumer) {
         let aligned = capacity_samples.max(FRAME_SAMPLES);
-        let aligned = if aligned % CHANNELS == 0 {
+        let aligned = if aligned.is_multiple_of(CHANNELS) {
             aligned
         } else {
             aligned + 1
@@ -735,7 +735,7 @@ mod tests {
         assert!((out.len() as isize - FRAME_SAMPLES as isize).abs() <= 4);
         assert_eq!(out.len() % 2, 0);
         // Constant 0.25 -> ~8192 on both L and R.
-        for pair in out.chunks_exact(2) {
+        for pair in out.as_chunks::<2>().0 {
             assert_eq!(pair[0], pair[1]);
             assert!((pair[0] - 8192).abs() <= 2);
         }

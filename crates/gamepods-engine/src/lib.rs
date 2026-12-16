@@ -318,27 +318,32 @@ impl DirectUsbSession {
 
         match result {
             Ok(stream) => {
+                // Store `self.stream` BEFORE the 550 ms sleep so cancelling `connect_gaming_mode`
+                // mid-wait still leaves the live stream tracked for clean teardown.
+                self.stream = Some(stream);
+                self.last_peer = Some(peer);
+
                 // Wait >=550 ms after AVDTP START before sending AACP 0x0B jitter buffer
                 // so AirPods H2 firmware accepts the target cleanly.
                 tokio::time::sleep(Duration::from_millis(POST_AVDTP_START_AACP_JITTER_DELAY_MS))
                     .await;
                 let aacp_0b =
                     encode_aacp_jitter_buffer_ms(opts.game_mode_enabled, opts.game_mode_target_ms);
-                match stream.send_aacp(&aacp_0b).await {
-                    Ok(()) => info!(
-                        game_mode_enabled = opts.game_mode_enabled,
-                        game_mode_target_ms = opts.game_mode_target_ms,
-                        "Direct USB AACP 0x0B jitter buffer sent on connect"
-                    ),
-                    Err(err) => warn!(
-                        game_mode_enabled = opts.game_mode_enabled,
-                        game_mode_target_ms = opts.game_mode_target_ms,
-                        %err,
-                        "Direct USB AACP 0x0B jitter buffer failed on connect"
-                    ),
+                if let Some(stream) = self.stream.as_ref() {
+                    match stream.send_aacp(&aacp_0b).await {
+                        Ok(()) => info!(
+                            game_mode_enabled = opts.game_mode_enabled,
+                            game_mode_target_ms = opts.game_mode_target_ms,
+                            "Direct USB AACP 0x0B jitter buffer sent on connect"
+                        ),
+                        Err(err) => warn!(
+                            game_mode_enabled = opts.game_mode_enabled,
+                            game_mode_target_ms = opts.game_mode_target_ms,
+                            %err,
+                            "Direct USB AACP 0x0B jitter buffer failed on connect"
+                        ),
+                    }
                 }
-                self.stream = Some(stream);
-                self.last_peer = Some(peer);
                 Ok(peer.to_string())
             }
             Err(error) => {

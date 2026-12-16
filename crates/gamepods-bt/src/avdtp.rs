@@ -161,7 +161,9 @@ impl SepInfo {
 
     /// Parse all 2-byte SEP entries from a `Discover` response payload.
     pub fn decode_list(raw: &[u8]) -> Vec<Self> {
-        raw.chunks_exact(2)
+        raw.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| Self {
                 seid: (c[0] >> 2) & 0x3F,
                 in_use: (c[0] & 0x02) != 0,
@@ -683,8 +685,18 @@ pub struct AvdtpSession {
     configured_remote_seid: Arc<RwLock<Option<u8>>>,
     latest_delay: Arc<RwLock<Option<DelayReportInfo>>>,
     delay_cb: Arc<RwLock<Option<DelayReportCallback>>>,
-    delay_rx: Mutex<Option<mpsc::UnboundedReceiver<DelayReportInfo>>>,
+    delay_rx: Mutex<Option<mpsc::Receiver<DelayReportInfo>>>,
     rx_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for AvdtpSession {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.rx_task.try_lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
+        }
+    }
 }
 
 impl AvdtpSession {
@@ -701,7 +713,7 @@ impl AvdtpSession {
         let configured_remote_seid = Arc::new(RwLock::new(None));
         let latest_delay = Arc::new(RwLock::new(None));
         let delay_cb = Arc::new(RwLock::new(delay_callback));
-        let (delay_tx, delay_rx) = mpsc::unbounded_channel();
+        let (delay_tx, delay_rx) = mpsc::channel(64);
 
         let task = spawn_avdtp_sig_loop(
             sig_channel.clone(),
@@ -758,7 +770,7 @@ impl AvdtpSession {
     }
 
     /// Take the stream of received [`DelayReportInfo`] notifications.
-    pub async fn take_delay_receiver(&self) -> Option<mpsc::UnboundedReceiver<DelayReportInfo>> {
+    pub async fn take_delay_receiver(&self) -> Option<mpsc::Receiver<DelayReportInfo>> {
         self.delay_rx.lock().await.take()
     }
 
@@ -1055,7 +1067,7 @@ fn spawn_avdtp_sig_loop(
     configured_remote_seid: Arc<RwLock<Option<u8>>>,
     latest_delay: Arc<RwLock<Option<DelayReportInfo>>>,
     delay_cb: Arc<RwLock<Option<DelayReportCallback>>>,
-    delay_tx: mpsc::UnboundedSender<DelayReportInfo>,
+    delay_tx: mpsc::Sender<DelayReportInfo>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(raw) = sig_channel.recv().await {
@@ -1107,7 +1119,7 @@ async fn handle_incoming_avdtp_command(
     configured_remote_seid: &Arc<RwLock<Option<u8>>>,
     latest_delay: &Arc<RwLock<Option<DelayReportInfo>>>,
     delay_cb: &Arc<RwLock<Option<DelayReportCallback>>>,
-    delay_tx: &mpsc::UnboundedSender<DelayReportInfo>,
+    delay_tx: &mpsc::Sender<DelayReportInfo>,
 ) -> AvdtpSignal {
     match sig.signal_id {
         signals::DISCOVER => {
@@ -1156,7 +1168,7 @@ async fn handle_incoming_avdtp_command(
                         cb(info);
                     }
                 }
-                let _ = delay_tx.send(info);
+                let _ = delay_tx.try_send(info);
                 AvdtpSignal::new(
                     sig.tx_label,
                     MessageType::ResponseAccept,

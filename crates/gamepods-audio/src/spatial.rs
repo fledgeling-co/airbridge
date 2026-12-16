@@ -379,6 +379,33 @@ impl BinauralSpatializer {
             1.0
         };
 
+        // Bit-transparent fast path when spatialization, mono downmix, balance, and ducking are
+        // all inactive and settled within epsilon (avoids soft_limit distortion on full-scale PCM).
+        if target_wet == 0.0
+            && target_mono == 0.0
+            && (target_gain_l - 1.0).abs() <= 1e-4
+            && (target_gain_r - 1.0).abs() <= 1e-4
+            && (target_duck - 1.0).abs() <= 1e-4
+            && self.smooth_wet <= 1e-4
+            && self.smooth_mono <= 1e-4
+            && (self.smooth_gain_l - 1.0).abs() <= 1e-4
+            && (self.smooth_gain_r - 1.0).abs() <= 1e-4
+            && (self.smooth_duck - 1.0).abs() <= 1e-4
+        {
+            self.smooth_wet = 0.0;
+            self.smooth_mono = 0.0;
+            self.smooth_gain_l = 1.0;
+            self.smooth_gain_r = 1.0;
+            self.smooth_duck = 1.0;
+            for f in 0..frames {
+                let dry_l = pcm[f * CHANNELS] as f32 / 32768.0;
+                let dry_r = pcm[f * CHANNELS + 1] as f32 / 32768.0;
+                self.src_delay[0].push(dry_l);
+                self.src_delay[1].push(dry_r);
+            }
+            return;
+        }
+
         // Per-sample smoothing coefficients:
         // - ~6 ms time constant for pose, balance, wet, mono crossfade
         // - ~20 ms ramp (~1500 Hz / 48k -> tau ~6 ms, settles to <1% in ~20 ms) for ducking
@@ -568,7 +595,11 @@ mod tests {
     #[test]
     fn off_mode_is_bit_transparent_at_neutral_settings() {
         let mut sp = BinauralSpatializer::new(SAMPLE_RATE);
-        let original = stereo_sine(0.5, 0.25, 1000.0, FRAME_SAMPLES_PER_CHANNEL);
+        let mut original = stereo_sine(0.5, 0.25, 1000.0, FRAME_SAMPLES_PER_CHANNEL);
+        original[0] = i16::MAX;
+        original[1] = i16::MIN;
+        original[2] = 32_000;
+        original[3] = -32_000;
         let mut buf = original.clone();
         sp.process_i16_in_place(&mut buf);
         assert_eq!(buf, original);

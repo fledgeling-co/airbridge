@@ -46,10 +46,7 @@ impl EqControl {
     /// Switches immediately to a built-in [`EqPreset`] (enabling EQ unless `Flat` without compressor).
     pub fn set_preset(&self, preset: EqPreset) {
         if let Ok(mut guard) = self.config.lock() {
-            guard.preset = preset;
-            guard.bands = preset.bands();
-            guard.late_night_compressor = preset.default_late_night_compressor();
-            guard.enabled = preset != EqPreset::Flat;
+            guard.apply_preset(preset);
             drop(guard);
             self.generation.fetch_add(1, Ordering::Release);
         }
@@ -562,5 +559,27 @@ mod tests {
         eq.process_i16_in_place(&mut frame);
         assert_eq!(eq.seen_generation, before_gen + 1);
         assert!(!eq.is_bypassed());
+    }
+
+    #[test]
+    fn set_preset_preserves_resolved_model_and_custom_bands() {
+        use gamepods_protocol::eq::AcousticModelProfile;
+        let ctrl = EqControl::default();
+        let mut cfg = ctrl.config();
+        cfg.resolved_model = AcousticModelProfile::AirPodsMax1;
+        ctrl.set_config(cfg);
+
+        ctrl.set_preset(EqPreset::FpsFootsteps);
+        let snap = ctrl.config();
+        assert_eq!(snap.resolved_model, AcousticModelProfile::AirPodsMax1);
+        assert_eq!(
+            snap.bands,
+            EqPreset::FpsFootsteps.bands_for_model(AcousticModelProfile::AirPodsMax1)
+        );
+
+        let custom_gain = 4.5f32;
+        assert!(ctrl.set_band(0, EqBand::new(31.0, custom_gain, 1.0)));
+        ctrl.set_preset(EqPreset::Custom);
+        assert!((ctrl.config().bands[0].gain_db - custom_gain).abs() < 0.01);
     }
 }

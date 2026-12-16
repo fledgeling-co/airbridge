@@ -832,7 +832,11 @@ fn build_pqmf_analysis_window(m: usize) -> [f64; 80] {
 
     let mut window = [0.0f64; 80];
     for n in 0..l {
-        let sign = if (n / two_m) % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if (n / two_m).is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
         window[n] = sign * proto[n] * scale;
     }
     window

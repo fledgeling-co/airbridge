@@ -836,12 +836,14 @@ pub mod apdg {
     pub const CACHED_MODEL_METADATA: u8 = 1;
     pub const CACHED_EAR_STATE: u8 = 5;
 
-    // Typed Feature 1 (`write_setting`) AACP control IDs.
-    pub const SETTING_LISTENING_MODE: u8 = 0x0D;
-    pub const SETTING_PERSONALIZED_VOLUME: u8 = 0x26;
-    pub const SETTING_CONVERSATION_AWARENESS: u8 = 0x28;
-    pub const SETTING_ADAPTIVE_STRENGTH: u8 = 0x2E;
-    pub const SETTING_ALLOW_OFF: u8 = 0x34;
+    // Typed Feature 1 (`write_setting`) AACP control IDs — aliased directly from
+    // `crate::aacp::control_selector` so both transports stay wire-identical.
+    pub const SETTING_LISTENING_MODE: u8 = crate::aacp::control_selector::LISTENING_MODE;
+    pub const SETTING_PERSONALIZED_VOLUME: u8 = crate::aacp::control_selector::PERSONALIZED_VOLUME;
+    pub const SETTING_CONVERSATION_AWARENESS: u8 =
+        crate::aacp::control_selector::CONVERSATION_AWARENESS;
+    pub const SETTING_ADAPTIVE_STRENGTH: u8 = crate::aacp::control_selector::ADAPTIVE_NOISE_LEVEL;
+    pub const SETTING_ALLOW_OFF: u8 = crate::aacp::control_selector::ALLOW_OFF_MODE;
 
     // Routing status flag bits (byte 2 of Feature 20 response).
     pub const ROUTING_OWNERSHIP_KNOWN: u8 = 1 << 0;
@@ -1571,6 +1573,18 @@ mod tests {
         assert_eq!(meta.device_name.as_deref(), Some("Luke's AirPods Max #3"));
         assert_eq!(meta.model_number.as_deref(), Some("A3184"));
         assert_eq!(meta.firmware.as_deref(), Some("7E99"));
+
+        // Verify cross-codec wire compatibility with `AacpFrame::DeviceInfo`.
+        let decoded_aacp = crate::aacp::AacpFrame::decode(&model_pkt).unwrap();
+        let crate::aacp::AacpFrame::DeviceInfo(info) = decoded_aacp else {
+            panic!("expected DeviceInfo");
+        };
+        assert_eq!(info.name.as_deref(), Some("Luke's AirPods Max #3"));
+        assert_eq!(info.model_number.as_deref(), Some("A3184"));
+        assert_eq!(info.firmware_version.as_deref(), Some("7E99"));
+        let reencoded = crate::aacp::AacpFrame::DeviceInfo(info).encode();
+        let roundtrip_meta = decode_cached_model_metadata(&reencoded).unwrap();
+        assert_eq!(roundtrip_meta, meta);
     }
 
     #[test]

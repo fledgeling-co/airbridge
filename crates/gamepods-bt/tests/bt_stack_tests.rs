@@ -2881,6 +2881,9 @@ async fn hci_enforces_encryption_key_size_rejects_disabled_and_tears_down_mid_se
     let (transport3, mut ctrl3) = MemoryTransport::pair();
     let host3 = HciHost::with_timeout(transport3, Some(ks.clone()), Duration::from_secs(2));
     let peer: BdAddr = "AA:BB:CC:11:22:33".parse().unwrap();
+    // Authorize SSP for `peer` so the test exercises the 0x03 Debug Combination Key check itself
+    // rather than passing via the fail-closed unauthorized-peer guard.
+    host3.set_ssp_pairing_target(Some(peer));
 
     let mid_ctrl = tokio::spawn(async move {
         // Send a Debug Combination Key (0x03) — must be ignored.
@@ -5388,4 +5391,133 @@ async fn hci_ssp_defaults_disabled_rejects_unsolicited_ssp_and_protects_existing
 
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(keys_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn hci_reset_and_connection_complete_clear_verified_encrypted_handles() {
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let handle: u16 = 0x0041;
+
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    assert!(host.is_link_encrypted(handle));
+
+    // HCI_Reset must clear `verified_encrypted_handles` so handle reuse cannot bypass Security Mode 4.
+    let reset_responder = tokio::spawn(async move {
+        if let Some(MockHostTx::Command(cmd)) = ctrl.recv().await {
+            assert_eq!(cmd.opcode, opcodes::RESET);
+            ctrl.send_event(ev_command_complete(opcodes::RESET, &[0x00]))
+                .unwrap();
+        }
+        ctrl
+    });
+    host.reset().await.unwrap();
+    let mut ctrl = reset_responder.await.unwrap();
+    assert!(
+        !host.is_link_encrypted(handle),
+        "HciHost::reset must clear verified_encrypted_handles"
+    );
+
+    // Re-encrypt handle, then emit a new unencrypted ConnectionComplete reusing the same handle.
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    assert!(host.is_link_encrypted(handle));
+    let mut cc = vec![0x00];
+    cc.extend_from_slice(&handle.to_le_bytes());
+    cc.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    cc.push(0x01); // ACL
+    cc.push(0x00); // encryption disabled
+    ctrl.send_event(HciEvent::new(events::CONNECTION_COMPLETE, cc))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !host.is_link_encrypted(handle),
+        "new unencrypted ConnectionComplete reusing a handle must clear verified_encrypted_handles"
+    );
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn l2cap_rejects_invalid_remote_cid_below_0x0040_and_sdp_caps_remote_mtu() {
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let l2cap = L2capManager::start(host.clone()).await.unwrap();
+    let _sdp_rx = l2cap.register_server(psm::SDP, DEFAULT_L2CAP_MTU).await;
+    let handle: u16 = 0x0052;
+
+    // Peer sends ConnectionRequest(PSM=SDP, remote_cid=0x0001) — must be rejected with 0x0006.
+    let mut bad_req = Vec::new();
+    bad_req.extend_from_slice(&psm::SDP.to_le_bytes());
+    bad_req.extend_from_slice(&0x0001u16.to_le_bytes());
+    ctrl.send_acl(wrap_l2cap_acl(
+        handle,
+        CID_SIGNALING,
+        &SignalingCommand::new(sig_codes::CONNECTION_REQUEST, 0x42, bad_req).to_bytes(),
+    ))
+    .unwrap();
+
+    let rsp_acl = tokio::time::timeout(Duration::from_secs(1), ctrl.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let MockHostTx::Acl(acl) = rsp_acl else {
+        panic!("expected L2CAP ConnectionResponse ACL");
+    };
+    let sig = SignalingCommand::decode_all(&acl.payload[4..])
+        .unwrap()
+        .remove(0);
+    assert_eq!(sig.code, sig_codes::CONNECTION_RESPONSE);
+    assert_eq!(sig.identifier, 0x42);
+    let result = u16::from_le_bytes([sig.data[4], sig.data[5]]);
+    assert_eq!(result, 0x0006); // Invalid Source CID
+
+    // SDP server enforces remote_mtu and rejects max_bytes < 7.
+    let sdp = SdpServer::new();
+    let mut req = Vec::new();
+    req.extend_from_slice(&DataElement::Sequence(vec![DataElement::Uuid16(0x110A)]).encode());
+    req.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    req.extend_from_slice(&DataElement::Sequence(vec![DataElement::Uint32(0x0000_FFFF)]).encode());
+    req.push(0); // continuation len = 0
+    let mut pdu = vec![0x06, 0x00, 0x01];
+    pdu.extend_from_slice(&(req.len() as u16).to_be_bytes());
+    pdu.extend_from_slice(&req);
+    let capped = sdp.handle_pdu_with_mtu(&pdu, 48);
+    assert!(
+        capped.len() <= 48,
+        "SDP response {} exceeded 48-byte remote MTU",
+        capped.len()
+    );
+
+    // max_bytes < 7 must return ErrorResponse(0x0003).
+    let mut small_req = Vec::new();
+    small_req.extend_from_slice(&DataElement::Sequence(vec![DataElement::Uuid16(0x110A)]).encode());
+    small_req.extend_from_slice(&3u16.to_be_bytes());
+    small_req
+        .extend_from_slice(&DataElement::Sequence(vec![DataElement::Uint32(0x0000_FFFF)]).encode());
+    small_req.push(0);
+    let mut small_pdu = vec![0x06, 0x00, 0x02];
+    small_pdu.extend_from_slice(&(small_req.len() as u16).to_be_bytes());
+    small_pdu.extend_from_slice(&small_req);
+    let err_rsp = sdp.handle_pdu_with_mtu(&small_pdu, 672);
+    assert_eq!(err_rsp[0], 0x01); // ErrorResponse
+    assert_eq!(u16::from_be_bytes([err_rsp[5], err_rsp[6]]), 0x0003);
+
+    l2cap.shutdown().await;
+    host.shutdown().await;
+}
+
+#[test]
+fn link_monitor_disabled_afh_mode_does_not_flag_congestion() {
+    let health = gamepods_bt::link_monitor::LinkHealthSnapshot {
+        handle: 0x0042,
+        rssi_dbm: Some(-52),
+        link_quality: Some(254),
+        afh_enabled: false,
+        afh_channel_map: Some([0u8; 10]),
+        afh_active_channels: 0,
+        acl_latency: gamepods_bt::link_monitor::AclLatencyStats::default(),
+    };
+    let rf = gamepods_bt::link_monitor::RfHealthSnapshot::from_link_health(&health, false);
+    assert_eq!(rf.afh_active_channels, None);
+    assert!(!rf.assessment.congested);
 }

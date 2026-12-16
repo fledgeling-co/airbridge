@@ -280,7 +280,7 @@ impl AppMixSmoother {
             }
             return;
         }
-        for frame in pcm.chunks_exact_mut(2) {
+        for frame in pcm.as_chunks_mut::<2>().0 {
             self.current_gain += (target - self.current_gain) * self.slew_coeff;
             let g = self.current_gain;
             frame[0] = (f32::from(frame[0]) * g).round().clamp(-32768.0, 32767.0) as i16;

@@ -163,6 +163,22 @@ pub fn generate_probe(config: &BenchmarkConfig) -> Result<Vec<f32>, BenchmarkErr
             "sample_rate must be >= 8000 Hz".into(),
         ));
     }
+    if !config.probe_duration_ms.is_finite()
+        || config.probe_duration_ms <= 0.0
+        || config.probe_duration_ms > 10_000.0
+    {
+        return Err(BenchmarkError::InvalidParams(
+            "probe_duration_ms must be finite and within (0, 10000] ms".into(),
+        ));
+    }
+    if !config.amplitude.is_finite()
+        || !config.chirp_start_hz.is_finite()
+        || !config.chirp_end_hz.is_finite()
+    {
+        return Err(BenchmarkError::InvalidParams(
+            "amplitude and chirp frequencies must be finite".into(),
+        ));
+    }
     let n = ((config.probe_duration_ms * config.sample_rate as f64) / 1000.0).round() as usize;
     if n < 32 {
         return Err(BenchmarkError::InvalidParams(
@@ -176,7 +192,18 @@ pub fn generate_probe(config: &BenchmarkConfig) -> Result<Vec<f32>, BenchmarkErr
     match config.probe_kind {
         ProbeKind::LogChirp => {
             let f0 = config.chirp_start_hz.max(50.0);
-            let f1 = config.chirp_end_hz.max(f0 + 100.0).min(sr * 0.45);
+            let max_f = sr * 0.45;
+            if f0 >= max_f {
+                return Err(BenchmarkError::InvalidParams(
+                    "chirp_start_hz must be below 0.45 * sample_rate".into(),
+                ));
+            }
+            let f1 = config.chirp_end_hz.max(f0 + 100.0).min(max_f);
+            if f1 <= f0 {
+                return Err(BenchmarkError::InvalidParams(
+                    "chirp_end_hz must exceed chirp_start_hz".into(),
+                ));
+            }
             let dur = n as f64 / sr;
             let k = (f1 / f0).ln() / dur;
             let taper = (n / 10).max(8);
@@ -228,9 +255,27 @@ pub fn measure_roundtrip_ms(
     recorded: &[f32],
     config: &BenchmarkConfig,
 ) -> Result<TrialMeasurement, BenchmarkError> {
+    if config.sample_rate < 8_000 {
+        return Err(BenchmarkError::InvalidParams(
+            "sample_rate must be >= 8000 Hz".into(),
+        ));
+    }
+    if !config.min_lag_ms.is_finite()
+        || !config.max_lag_ms.is_finite()
+        || !config.min_snr_ratio.is_finite()
+    {
+        return Err(BenchmarkError::InvalidParams(
+            "lag bounds and min_snr_ratio must be finite".into(),
+        ));
+    }
     if probe.len() < 16 {
         return Err(BenchmarkError::InvalidParams(
             "probe must have at least 16 samples".into(),
+        ));
+    }
+    if probe.iter().any(|s| !s.is_finite()) || recorded.iter().any(|s| !s.is_finite()) {
+        return Err(BenchmarkError::InvalidParams(
+            "probe and recorded audio must contain only finite samples".into(),
         ));
     }
     let sr = config.sample_rate as f64;
@@ -289,13 +334,12 @@ pub fn measure_roundtrip_ms(
             floor_cnt += 1;
         }
     }
-    let noise_rms = if floor_cnt > 0 {
-        (floor_sq / floor_cnt as f64).sqrt().max(1e-6)
-    } else {
-        1e-6
-    };
+    if floor_cnt == 0 {
+        return Err(BenchmarkError::RecordingTooShort);
+    }
+    let noise_rms = (floor_sq / floor_cnt as f64).sqrt().max(1e-6);
     let snr_ratio = best_abs / noise_rms;
-    if snr_ratio < config.min_snr_ratio {
+    if !snr_ratio.is_finite() || snr_ratio < config.min_snr_ratio {
         return Err(BenchmarkError::LowConfidence {
             snr_ratio,
             min_snr: config.min_snr_ratio,
@@ -747,5 +791,44 @@ mod tests {
             "orphaned tmp files left behind: {leftovers:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_rejects_nan_invalid_chirp_and_empty_noise_floor() {
+        let mut bad_chirp = BenchmarkConfig {
+            sample_rate: 8_000,
+            chirp_start_hz: 3_600.0,
+            ..BenchmarkConfig::default()
+        };
+        assert!(matches!(
+            generate_probe(&bad_chirp),
+            Err(BenchmarkError::InvalidParams(_))
+        ));
+        bad_chirp.probe_duration_ms = f64::INFINITY;
+        assert!(matches!(
+            generate_probe(&bad_chirp),
+            Err(BenchmarkError::InvalidParams(_))
+        ));
+
+        let cfg = BenchmarkConfig::default();
+        let probe = generate_probe(&cfg).unwrap();
+        let mut recorded = vec![0.0f32; probe.len() + 24_000];
+        recorded[500] = f32::NAN;
+        assert!(matches!(
+            measure_roundtrip_ms(&probe, &recorded, &cfg),
+            Err(BenchmarkError::InvalidParams(_))
+        ));
+
+        // Narrow search span with zero samples outside the peak guard must fail RecordingTooShort.
+        let narrow_cfg = BenchmarkConfig {
+            min_lag_ms: 0.0,
+            max_lag_ms: 5.0,
+            ..BenchmarkConfig::default()
+        };
+        let short_rec = vec![0.01f32; probe.len() + 250];
+        assert!(matches!(
+            measure_roundtrip_ms(&probe, &short_rec, &narrow_cfg),
+            Err(BenchmarkError::RecordingTooShort)
+        ));
     }
 }

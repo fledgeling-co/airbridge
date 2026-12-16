@@ -194,6 +194,21 @@ impl SidetoneDsp {
             1.0
         };
 
+        // Bit-transparent fast path when sidetone, voice ducking, and bedtime fade are all
+        // inactive and settled within epsilon (avoids soft_limit distortion on full-scale PCM).
+        if target_sidetone == 0.0
+            && self.smooth_sidetone_level <= 1e-4
+            && (target_duck - 1.0).abs() <= 1e-4
+            && (self.smooth_duck_gain - 1.0).abs() <= 1e-4
+            && (target_bedtime - 1.0).abs() <= 1e-4
+            && (self.smooth_bedtime_gain - 1.0).abs() <= 1e-4
+        {
+            self.smooth_sidetone_level = 0.0;
+            self.smooth_duck_gain = 1.0;
+            self.smooth_bedtime_gain = 1.0;
+            return;
+        }
+
         // Fast attack (40 ms), gentle release (600 ms) for background ducking.
         let attack_coeff = 1.0 - (-1.0 / (VAD_ATTACK_SECS * self.sample_rate)).exp();
         let release_coeff = 1.0 - (-1.0 / (VAD_RELEASE_SECS * self.sample_rate)).exp();
@@ -482,5 +497,14 @@ mod tests {
             proc.process_i16_in_place_with_mic(&mut buf, None);
         }
         assert!(rms_norm(&buf) < 0.005);
+    }
+
+    #[test]
+    fn inactive_sidetone_and_duck_is_bit_transparent_at_full_scale() {
+        let mut proc = SidetoneAndDuckProcessor::new(SAMPLE_RATE);
+        let original = vec![i16::MAX, i16::MIN, 32_000, -32_000, 30_500, -30_500, 0, 1];
+        let mut buf = original.clone();
+        proc.process_i16_in_place_with_mic(&mut buf, None);
+        assert_eq!(buf, original);
     }
 }

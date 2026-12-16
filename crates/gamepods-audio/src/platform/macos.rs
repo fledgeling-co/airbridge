@@ -403,8 +403,11 @@ impl AudioCaptureSource for MacOsAudioCapture {
                 let mut resampler = StereoResampler::new(native_rate, native_channels as usize);
 
                 let running_on_error = Arc::clone(&running);
+                let error_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let error_count_cb = Arc::clone(&error_count);
                 let err_cb = move |err: cpal::Error| {
-                    tracing::warn!(error = %err, "CoreAudio capture stream error");
+                    // Real-time audio callback: never allocate or take tracing locks here.
+                    error_count_cb.fetch_add(1, Ordering::Relaxed);
                     if is_fatal_cpal_stream_error(&err) {
                         running_on_error.store(false, Ordering::Release);
                     }
@@ -470,8 +473,26 @@ impl AudioCaptureSource for MacOsAudioCapture {
                     loopback: true,
                 }));
 
-                // Park thread keeping `cpal::Stream` alive until `stop()` signals exit.
-                let _ = stop_rx.recv();
+                // Park thread keeping `cpal::Stream` and any `OutputTap` alive until `stop()`
+                // signals exit OR a fatal CPAL error clears `running` (promptly tearing down
+                // muting CoreAudio process taps).
+                loop {
+                    match stop_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let errs = error_count.swap(0, Ordering::AcqRel);
+                            if errs > 0 {
+                                tracing::warn!(
+                                    count = errs,
+                                    "CoreAudio capture stream reported error(s)"
+                                );
+                            }
+                            if !running.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
+                }
                 drop(stream);
                 drop(tap);
                 running.store(false, Ordering::Release);
@@ -1240,7 +1261,9 @@ impl DesktopMicManager for MacOsDesktopMicManager {
                 .description()
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|_| dev.to_string());
-            if is_probable_loopback_name(&name) {
+            if is_probable_loopback_name(&name)
+                || super::microphone::is_loopback_microphone_name(&name)
+            {
                 continue;
             }
             let cfg = dev.default_input_config().ok();

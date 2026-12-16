@@ -169,19 +169,35 @@ impl KeyStore {
 
     /// Open a key store at an explicit path, loading existing keys if the file exists.
     pub fn open(path: impl Into<PathBuf>) -> BtResult<Self> {
+        const MAX_KEYSTORE_BYTES: u64 = 1024 * 1024;
         let path = path.into();
-        let data = if path.exists() {
-            let raw = fs::read_to_string(&path)?;
-            let trimmed = raw.trim_start_matches('\u{feff}');
-            if trimmed.trim().is_empty() {
-                KeyStoreFile::default()
-            } else {
-                serde_json::from_str::<KeyStoreFile>(trimmed).map_err(|e| {
-                    BtError::Keystore(format!("failed to parse {}: {e}", path.display()))
-                })?
+        let data = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(BtError::Keystore(format!(
+                        "refusing to open non-regular keystore path {}",
+                        path.display()
+                    )));
+                }
+                if meta.len() > MAX_KEYSTORE_BYTES {
+                    return Err(BtError::Keystore(format!(
+                        "keystore {} exceeds {} byte limit",
+                        path.display(),
+                        MAX_KEYSTORE_BYTES
+                    )));
+                }
+                let raw = fs::read_to_string(&path)?;
+                let trimmed = raw.trim_start_matches('\u{feff}');
+                if trimmed.trim().is_empty() {
+                    KeyStoreFile::default()
+                } else {
+                    serde_json::from_str::<KeyStoreFile>(trimmed).map_err(|e| {
+                        BtError::Keystore(format!("failed to parse {}: {e}", path.display()))
+                    })?
+                }
             }
-        } else {
-            KeyStoreFile::default()
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => KeyStoreFile::default(),
+            Err(err) => return Err(err.into()),
         };
 
         Ok(Self {
@@ -526,23 +542,25 @@ impl KeyStore {
     fn write_atomic(&self, data: &KeyStoreFile) -> BtResult<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
+                let existed = parent.exists();
                 fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                if !existed {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
         }
 
         let payload = serde_json::to_vec_pretty(data)
             .map_err(|e| BtError::Keystore(format!("JSON serialization failed: {e}")))?;
 
-        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let file_name = self
             .path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("keys.json");
-        let tmp_path = self
-            .path
-            .with_file_name(format!(".{file_name}.tmp.{pid}.{nonce}"));
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -552,7 +570,40 @@ impl KeyStore {
             opts.mode(0o600);
         }
 
-        let mut tmp = opts.open(&tmp_path)?;
+        let (tmp_path, mut tmp) = {
+            let mut created = None;
+            let mut last_err = None;
+            for _ in 0..16 {
+                let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+                let candidate = self
+                    .path
+                    .with_file_name(format!(".{file_name}.tmp.{pid}.{nonce}"));
+                match opts.open(&candidate) {
+                    Ok(file) => {
+                        created = Some((candidate, file));
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            match created {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err
+                        .unwrap_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "failed to create unique keystore temp file",
+                            )
+                        })
+                        .into());
+                }
+            }
+        };
         let write_result = write_keystore_tmp(&mut tmp, &payload);
         drop(tmp);
 

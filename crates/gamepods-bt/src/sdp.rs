@@ -371,6 +371,12 @@ impl SdpServer {
 
     /// Process a single raw SDP request PDU and return the encoded SDP response PDU.
     pub fn handle_pdu(&self, pdu: &[u8]) -> Vec<u8> {
+        self.handle_pdu_with_mtu(pdu, usize::MAX)
+    }
+
+    /// Process a single raw SDP request PDU, capping the encoded response PDU length to `max_pdu_len`
+    /// (typically the peer's negotiated L2CAP `remote_mtu`).
+    pub fn handle_pdu_with_mtu(&self, pdu: &[u8], max_pdu_len: usize) -> Vec<u8> {
         if pdu.len() < 5 {
             return encode_error_response(0, 0x0004); // Invalid PDU Size
         }
@@ -383,22 +389,32 @@ impl SdpServer {
         let params = &pdu[5..5 + param_len];
 
         match id {
-            pdu_id::SERVICE_SEARCH_REQUEST => self.handle_service_search(tx_id, params),
-            pdu_id::SERVICE_ATTRIBUTE_REQUEST => self.handle_service_attribute(tx_id, params),
+            pdu_id::SERVICE_SEARCH_REQUEST => {
+                self.handle_service_search(tx_id, params, max_pdu_len)
+            }
+            pdu_id::SERVICE_ATTRIBUTE_REQUEST => {
+                self.handle_service_attribute(tx_id, params, max_pdu_len)
+            }
             pdu_id::SERVICE_SEARCH_ATTRIBUTE_REQUEST => {
-                self.handle_service_search_attribute(tx_id, params)
+                self.handle_service_search_attribute(tx_id, params, max_pdu_len)
             }
             _ => encode_error_response(tx_id, 0x0003), // Invalid request syntax
         }
     }
 
-    /// Serve an open L2CAP SDP channel (`PSM 0x0001`) until the peer disconnects.
+    /// Serve an open L2CAP SDP channel (`PSM 0x0001`) until the peer disconnects or idles past 30 s.
     pub async fn serve_channel(&self, channel: L2capChannel) {
-        while let Some(req) = channel.recv().await {
-            let rsp = self.handle_pdu(&req);
+        const SDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let remote_mtu = usize::from(channel.remote_mtu()).max(48);
+        loop {
+            let Ok(Some(req)) = tokio::time::timeout(SDP_IDLE_TIMEOUT, channel.recv()).await else {
+                break;
+            };
+            let rsp = self.handle_pdu_with_mtu(&req, remote_mtu);
             trace!(
                 req_len = req.len(),
                 rsp_len = rsp.len(),
+                remote_mtu,
                 "SDP response transmitted"
             );
             if channel.send(&rsp).await.is_err() {
@@ -407,7 +423,7 @@ impl SdpServer {
         }
     }
 
-    fn handle_service_search(&self, tx_id: u16, params: &[u8]) -> Vec<u8> {
+    fn handle_service_search(&self, tx_id: u16, params: &[u8], max_pdu_len: usize) -> Vec<u8> {
         let Ok((pattern_elem, consumed)) = DataElement::decode(params) else {
             return encode_error_response(tx_id, 0x0003);
         };
@@ -437,7 +453,9 @@ impl SdpServer {
             .collect();
 
         let total = handles.len();
-        let slice_end = (offset + max_count.max(1)).min(total);
+        let mtu_handle_cap = (max_pdu_len.saturating_sub(12) / 4).max(1);
+        let page_limit = max_count.max(1).min(mtu_handle_cap);
+        let slice_end = (offset + page_limit).min(total);
         let page = if offset < total {
             &handles[offset..slice_end]
         } else {
@@ -460,7 +478,7 @@ impl SdpServer {
         wrap_sdp_pdu(pdu_id::SERVICE_SEARCH_RESPONSE, tx_id, &payload)
     }
 
-    fn handle_service_attribute(&self, tx_id: u16, params: &[u8]) -> Vec<u8> {
+    fn handle_service_attribute(&self, tx_id: u16, params: &[u8], max_pdu_len: usize) -> Vec<u8> {
         if params.len() < 6 {
             return encode_error_response(tx_id, 0x0004);
         }
@@ -486,10 +504,16 @@ impl SdpServer {
             &full,
             offset,
             max_bytes,
+            max_pdu_len,
         )
     }
 
-    fn handle_service_search_attribute(&self, tx_id: u16, params: &[u8]) -> Vec<u8> {
+    fn handle_service_search_attribute(
+        &self,
+        tx_id: u16,
+        params: &[u8],
+        max_pdu_len: usize,
+    ) -> Vec<u8> {
         let Ok((pattern_elem, consumed1)) = DataElement::decode(params) else {
             return encode_error_response(tx_id, 0x0003);
         };
@@ -526,6 +550,7 @@ impl SdpServer {
             &full,
             offset,
             max_bytes,
+            max_pdu_len,
         )
     }
 }
@@ -710,11 +735,17 @@ fn encode_paginated_attr_response(
     full: &[u8],
     offset: usize,
     max_bytes: usize,
+    max_pdu_len: usize,
 ) -> Vec<u8> {
+    if max_bytes < 7 {
+        return encode_error_response(tx_id, 0x0003); // Invalid request syntax
+    }
     if offset > full.len() {
         return encode_error_response(tx_id, 0x0005);
     }
-    let limit = max_bytes.max(7);
+    // SDP PDU header (5 B) + AttributeListsByteCount (2 B) + up to 3 B continuation state = 10 B.
+    let mtu_budget = max_pdu_len.saturating_sub(10).max(7);
+    let limit = max_bytes.min(mtu_budget);
     let end = (offset + limit).min(full.len());
     let chunk = &full[offset..end];
 

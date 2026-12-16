@@ -198,7 +198,7 @@ mod integration_tests {
         spatializer.process_i16_in_place(&mut frame);
         mixer.start_ping(PingBudTarget::Left, 1);
         mixer.mix_into_frame(&mut frame);
-        assert!(frame.chunks_exact(CHANNELS).all(|lr| lr[1] == 0));
+        assert!(frame.as_chunks::<CHANNELS>().0.iter().all(|lr| lr[1] == 0));
 
         // Verify ProcessEnumerator returns protocol RunningProcessInfo entries cleanly.
         let procs = crate::platform::mock::MockProcessEnumerator::new();

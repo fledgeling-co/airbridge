@@ -86,7 +86,7 @@ impl LinuxAudioCapture {
                 let mut pcm = [0_i16; 960];
                 let mut ready = Some(ready_tx);
                 while output.read_exact(&mut bytes).is_ok() {
-                    for (sample, pair) in pcm.iter_mut().zip(bytes.chunks_exact(2)) {
+                    for (sample, pair) in pcm.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
                         *sample = i16::from_le_bytes([pair[0], pair[1]]);
                     }
                     producer.push_i16(&pcm);
@@ -295,8 +295,11 @@ impl AudioCaptureSource for LinuxAudioCapture {
                 let mut resampler = StereoResampler::new(native_rate, native_channels as usize);
 
                 let running_on_error = Arc::clone(&running);
+                let error_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let error_count_cb = Arc::clone(&error_count);
                 let err_cb = move |err: cpal::Error| {
-                    tracing::warn!(error = %err, "Linux capture stream error");
+                    // Real-time audio callback: never allocate or take tracing locks here.
+                    error_count_cb.fetch_add(1, Ordering::Relaxed);
                     if is_fatal_cpal_stream_error(&err) {
                         running_on_error.store(false, Ordering::Release);
                     }
@@ -337,14 +340,17 @@ impl AudioCaptureSource for LinuxAudioCapture {
                     }
                 };
 
+                // Set `running` before `stream.play()` so an immediate fatal callback error
+                // is never overwritten by a trailing `running.store(true)`.
+                running.store(true, Ordering::Release);
                 if let Err(e) = stream.play() {
+                    running.store(false, Ordering::Release);
                     let _ = ready_tx.send(Err(PlatformError::Backend(format!(
                         "failed to start Linux capture stream: {e}"
                     ))));
                     return;
                 }
 
-                running.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(CaptureSessionInfo {
                     device_id: dev_id,
                     device_name: dev_name,
@@ -353,7 +359,23 @@ impl AudioCaptureSource for LinuxAudioCapture {
                     loopback,
                 }));
 
-                let _ = stop_rx.recv();
+                loop {
+                    match stop_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let errs = error_count.swap(0, Ordering::AcqRel);
+                            if errs > 0 {
+                                tracing::warn!(
+                                    count = errs,
+                                    "Linux capture stream reported error(s)"
+                                );
+                            }
+                            if !running.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
+                }
                 drop(stream);
                 running.store(false, Ordering::Release);
             })
@@ -443,6 +465,7 @@ impl LinuxVolumeSync {
 impl SystemVolumeSync for LinuxVolumeSync {
     fn get_volume(&self) -> Result<VolumeState, PlatformError> {
         if let Ok(out) = Command::new("wpctl")
+            .env("LC_ALL", "C")
             .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
             .output()
         {
@@ -455,25 +478,37 @@ impl SystemVolumeSync for LinuxVolumeSync {
         }
 
         let vol_out = Command::new("pactl")
+            .env("LC_ALL", "C")
             .args(["get-sink-volume", "@DEFAULT_SINK@"])
             .output()
             .map_err(|e| PlatformError::Backend(format!("wpctl/pactl unavailable: {e}")))?;
+        if !vol_out.status.success() {
+            return Err(PlatformError::Backend(
+                "pactl get-sink-volume exited with error".into(),
+            ));
+        }
         let vol_text = String::from_utf8_lossy(&vol_out.stdout);
         let level = Self::parse_pactl_percent(&vol_text).ok_or_else(|| {
             PlatformError::Backend(format!("failed to parse pactl volume: {}", vol_text.trim()))
         })?;
         let muted = Command::new("pactl")
+            .env("LC_ALL", "C")
             .args(["get-sink-mute", "@DEFAULT_SINK@"])
             .output()
             .ok()
+            .filter(|o| o.status.success())
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
 
         Ok(VolumeState { level, muted })
     }
 
     fn set_volume(&self, level: f32) -> Result<(), PlatformError> {
+        if !level.is_finite() {
+            return Err(PlatformError::Backend("volume level must be finite".into()));
+        }
         let clamped = level.clamp(0.0, 1.0);
         let wp_ok = Command::new("wpctl")
+            .env("LC_ALL", "C")
             .args([
                 "set-volume",
                 "@DEFAULT_AUDIO_SINK@",
@@ -484,6 +519,7 @@ impl SystemVolumeSync for LinuxVolumeSync {
         if !wp_ok {
             let pct = format!("{}%", (clamped * 100.0).round() as u32);
             let status = Command::new("pactl")
+                .env("LC_ALL", "C")
                 .args(["set-sink-volume", "@DEFAULT_SINK@", &pct])
                 .status()
                 .map_err(|e| PlatformError::Backend(format!("pactl set-sink-volume: {e}")))?;
@@ -852,6 +888,94 @@ impl LinuxDesktopMicManager {
 
 impl DesktopMicManager for LinuxDesktopMicManager {
     fn list_microphones(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
+        // Prefer PulseAudio/PipeWire `pactl list sources` so returned `AudioDeviceInfo.id`
+        // values are directly accepted by `set_default_microphone` (`pactl set-default-source`).
+        if let Ok(out) = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["list", "sources"])
+            .output()
+        {
+            if out.status.success() {
+                let default_source = Command::new("pactl")
+                    .env("LC_ALL", "C")
+                    .args(["get-default-source"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut mics = Vec::new();
+                let mut cur_id: Option<String> = None;
+                let mut cur_desc: Option<String> = None;
+                let mut cur_rate: u32 = SAMPLE_RATE;
+                let mut cur_channels: u16 = 1;
+
+                let flush = |mics: &mut Vec<AudioDeviceInfo>,
+                             cur_id: &mut Option<String>,
+                             cur_desc: &mut Option<String>,
+                             cur_rate: &mut u32,
+                             cur_channels: &mut u16| {
+                    if let Some(id) = cur_id.take() {
+                        let name = cur_desc.take().unwrap_or_else(|| id.clone());
+                        if !is_linux_monitor_name(&id)
+                            && !is_linux_monitor_name(&name)
+                            && !super::microphone::is_loopback_microphone_name(&name)
+                        {
+                            mics.push(AudioDeviceInfo {
+                                is_default: default_source.as_deref() == Some(id.as_str()),
+                                is_loopback: false,
+                                id,
+                                name,
+                                sample_rate: *cur_rate,
+                                channels: *cur_channels,
+                            });
+                        }
+                    } else {
+                        *cur_desc = None;
+                    }
+                    *cur_rate = SAMPLE_RATE;
+                    *cur_channels = 1;
+                };
+
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("Source #") {
+                        flush(
+                            &mut mics,
+                            &mut cur_id,
+                            &mut cur_desc,
+                            &mut cur_rate,
+                            &mut cur_channels,
+                        );
+                    } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+                        cur_id = Some(rest.trim().to_string());
+                    } else if let Some(rest) = trimmed.strip_prefix("Description:") {
+                        cur_desc = Some(rest.trim().to_string());
+                    } else if let Some(rest) = trimmed.strip_prefix("Sample Specification:") {
+                        for tok in rest.split_whitespace() {
+                            if let Some(ch) = tok.strip_suffix("ch").and_then(|s| s.parse().ok()) {
+                                cur_channels = ch;
+                            } else if let Some(hz) =
+                                tok.strip_suffix("Hz").and_then(|s| s.parse().ok())
+                            {
+                                cur_rate = hz;
+                            }
+                        }
+                    }
+                }
+                flush(
+                    &mut mics,
+                    &mut cur_id,
+                    &mut cur_desc,
+                    &mut cur_rate,
+                    &mut cur_channels,
+                );
+                return Ok(mics);
+            }
+        }
+
         let host = cpal::default_host();
         let default_in = host
             .default_input_device()
@@ -871,7 +995,8 @@ impl DesktopMicManager for LinuxDesktopMicManager {
                 .description()
                 .map(|d| d.name().to_string())
                 .unwrap_or_else(|_| dev.to_string());
-            if is_linux_monitor_name(&name) {
+            if is_linux_monitor_name(&name) || super::microphone::is_loopback_microphone_name(&name)
+            {
                 continue;
             }
             let cfg = dev.default_input_config().ok();
@@ -1145,51 +1270,72 @@ impl ChatMixController for LinuxChatMixController {
         let mut voice_updated = 0usize;
         let mut game_updated = 0usize;
 
-        if let Ok(out) = Command::new("pactl").args(["list", "sink-inputs"]).output() {
+        if let Ok(out) = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["list", "sink-inputs"])
+            .output()
+        {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut current_id: Option<String> = None;
-                let mut current_app = String::new();
+                let mut current_binary = String::new();
+                let mut current_name = String::new();
 
-                let apply_one =
-                    |id: &str, app: &str, voice_updated: &mut usize, game_updated: &mut usize| {
-                        let is_voice = is_voice_chat_app(app, voice_apps);
-                        let pct = format!(
-                            "{}%",
-                            ((if is_voice { chat_gain } else { game_gain }) * 100.0).round() as u32
-                        );
-                        if Command::new("pactl")
-                            .args(["set-sink-input-volume", id, &pct])
-                            .status()
-                            .is_ok_and(|s| s.success())
-                        {
-                            if is_voice {
-                                *voice_updated += 1;
-                            } else {
-                                *game_updated += 1;
-                            }
+                let apply_one = |id: &str,
+                                 binary: &str,
+                                 app_name: &str,
+                                 voice_updated: &mut usize,
+                                 game_updated: &mut usize| {
+                    let is_voice = (!binary.is_empty() && is_voice_chat_app(binary, voice_apps))
+                        || (!app_name.is_empty() && is_voice_chat_app(app_name, voice_apps));
+                    let pct = format!(
+                        "{}%",
+                        ((if is_voice { chat_gain } else { game_gain }) * 100.0).round() as u32
+                    );
+                    if Command::new("pactl")
+                        .env("LC_ALL", "C")
+                        .args(["set-sink-input-volume", "--", id, &pct])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {
+                        if is_voice {
+                            *voice_updated += 1;
+                        } else {
+                            *game_updated += 1;
                         }
-                    };
+                    }
+                };
 
                 for line in text.lines() {
                     let trimmed = line.trim();
                     if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
                         if let Some(id) = current_id.take() {
-                            apply_one(&id, &current_app, &mut voice_updated, &mut game_updated);
+                            apply_one(
+                                &id,
+                                &current_binary,
+                                &current_name,
+                                &mut voice_updated,
+                                &mut game_updated,
+                            );
                         }
                         current_id = Some(rest.trim().to_string());
-                        current_app.clear();
-                    } else if let Some(val) = trimmed
-                        .strip_prefix("application.process.binary = ")
-                        .or_else(|| trimmed.strip_prefix("application.name = "))
+                        current_binary.clear();
+                        current_name.clear();
+                    } else if let Some(val) = trimmed.strip_prefix("application.process.binary = ")
                     {
-                        if current_app.is_empty() {
-                            current_app = val.trim().trim_matches('"').to_string();
-                        }
+                        current_binary = val.trim().trim_matches('"').to_string();
+                    } else if let Some(val) = trimmed.strip_prefix("application.name = ") {
+                        current_name = val.trim().trim_matches('"').to_string();
                     }
                 }
                 if let Some(id) = current_id.take() {
-                    apply_one(&id, &current_app, &mut voice_updated, &mut game_updated);
+                    apply_one(
+                        &id,
+                        &current_binary,
+                        &current_name,
+                        &mut voice_updated,
+                        &mut game_updated,
+                    );
                 }
             }
         }

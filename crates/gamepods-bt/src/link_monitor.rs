@@ -97,7 +97,11 @@ impl RfHealthSnapshot {
         let acl_p50_ms = has_samples.then_some(health.acl_latency.p50_ms as f32);
         let acl_p95_ms = has_samples.then_some(health.acl_latency.p95_ms as f32);
         let acl_max_ms = has_samples.then_some(health.acl_latency.max_ms as f32);
-        let afh_active_channels = health.afh_channel_map.map(|_| health.afh_active_channels);
+        let afh_active_channels = if health.afh_enabled && health.afh_channel_map.is_some() {
+            Some(health.afh_active_channels)
+        } else {
+            None
+        };
 
         let input = RfHealthInput {
             acl_p50_ms,
@@ -323,8 +327,8 @@ impl LinkMonitor {
         let link_quality = hci.read_link_quality(handle).await.ok();
         let (afh_enabled, afh_channel_map, afh_active_channels) =
             match hci.read_afh_channel_map(handle).await {
-                Ok((mode, map)) => (mode != 0, Some(map), count_afh_active_channels(&map)),
-                Err(_) => (false, None, 0),
+                Ok((mode, map)) if mode != 0 => (true, Some(map), count_afh_active_channels(&map)),
+                Ok(_) | Err(_) => (false, None, 0),
             };
 
         Ok(LinkHealthSnapshot {

@@ -432,10 +432,6 @@ impl AudioCaptureSource for WindowsAudioCapture {
                 let mut resampler =
                     StereoResampler::new(info.native_sample_rate, info.native_channels as usize);
                 let channels = info.native_channels as usize;
-                let mut scratch = Vec::<i16>::with_capacity(2048);
-                let mut silence_scratch = Vec::<f32>::new();
-                let mut f32_scratch = Vec::<f32>::new();
-                let mut i16_scratch = Vec::<i16>::new();
 
                 running.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(info));
@@ -484,23 +480,20 @@ impl AudioCaptureSource for WindowsAudioCapture {
                         let n_frames = num_frames as usize;
                         if let Some(sample_count) = n_frames.checked_mul(channels).filter(|&n| n > 0)
                         {
-                            scratch.clear();
                             if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0
                                 || data_ptr.is_null()
                             {
-                                if sample_count
-                                    <= isize::MAX as usize / std::mem::size_of::<f32>()
-                                {
-                                    silence_scratch.clear();
-                                    silence_scratch.resize(sample_count, 0.0);
-                                    resampler.process_f32(&silence_scratch, &mut scratch);
-                                }
+                                resampler.process_frames_to_producer(
+                                    n_frames,
+                                    &mut producer,
+                                    |_| (0.0, 0.0),
+                                );
                             } else {
                                 match sample_kind {
                                     WasapiSampleKind::Float32 => {
-                                        if let Some(byte_len) = sample_count
+                                        if sample_count
                                             .checked_mul(std::mem::size_of::<f32>())
-                                            .filter(|&b| b <= isize::MAX as usize)
+                                            .is_some_and(|b| b <= isize::MAX as usize)
                                         {
                                             let f32_ptr = data_ptr.cast_const().cast::<f32>();
                                             if f32_ptr.is_aligned() {
@@ -509,27 +502,38 @@ impl AudioCaptureSource for WindowsAudioCapture {
                                                 let samples = unsafe {
                                                     slice::from_raw_parts(f32_ptr, sample_count)
                                                 };
-                                                resampler.process_f32(samples, &mut scratch);
+                                                resampler
+                                                    .process_f32_to_producer(samples, &mut producer);
                                             } else {
-                                                f32_scratch.clear();
-                                                f32_scratch.resize(sample_count, 0.0);
-                                                // SAFETY: Copying `byte_len` bytes from non-overlapping
-                                                // WASAPI buffer into aligned `f32_scratch`.
-                                                unsafe {
-                                                    ptr::copy_nonoverlapping(
-                                                        data_ptr,
-                                                        f32_scratch.as_mut_ptr().cast::<u8>(),
-                                                        byte_len,
-                                                    );
-                                                }
-                                                resampler.process_f32(&f32_scratch, &mut scratch);
+                                                resampler.process_frames_to_producer(
+                                                    n_frames,
+                                                    &mut producer,
+                                                    |f| {
+                                                        let base = f * channels;
+                                                        // SAFETY: `base + 1 < sample_count` when `channels >= 2`,
+                                                        // and `sample_count * size_of::<f32>() <= isize::MAX`.
+                                                        unsafe {
+                                                            let l = ptr::read_unaligned(
+                                                                f32_ptr.add(base),
+                                                            );
+                                                            let r = if channels >= 2 {
+                                                                ptr::read_unaligned(
+                                                                    f32_ptr.add(base + 1),
+                                                                )
+                                                            } else {
+                                                                l
+                                                            };
+                                                            (l, r)
+                                                        }
+                                                    },
+                                                );
                                             }
                                         }
                                     }
                                     WasapiSampleKind::Int16 => {
-                                        if let Some(byte_len) = sample_count
+                                        if sample_count
                                             .checked_mul(std::mem::size_of::<i16>())
-                                            .filter(|&b| b <= isize::MAX as usize)
+                                            .is_some_and(|b| b <= isize::MAX as usize)
                                         {
                                             let i16_ptr = data_ptr.cast_const().cast::<i16>();
                                             if i16_ptr.is_aligned() {
@@ -538,27 +542,35 @@ impl AudioCaptureSource for WindowsAudioCapture {
                                                 let samples = unsafe {
                                                     slice::from_raw_parts(i16_ptr, sample_count)
                                                 };
-                                                resampler.process_i16(samples, &mut scratch);
+                                                resampler
+                                                    .process_i16_to_producer(samples, &mut producer);
                                             } else {
-                                                i16_scratch.clear();
-                                                i16_scratch.resize(sample_count, 0);
-                                                // SAFETY: Copying `byte_len` bytes from non-overlapping
-                                                // WASAPI buffer into aligned `i16_scratch`.
-                                                unsafe {
-                                                    ptr::copy_nonoverlapping(
-                                                        data_ptr,
-                                                        i16_scratch.as_mut_ptr().cast::<u8>(),
-                                                        byte_len,
-                                                    );
-                                                }
-                                                resampler.process_i16(&i16_scratch, &mut scratch);
+                                                resampler.process_frames_to_producer(
+                                                    n_frames,
+                                                    &mut producer,
+                                                    |f| {
+                                                        let base = f * channels;
+                                                        // SAFETY: `base + 1 < sample_count` when `channels >= 2`,
+                                                        // and `sample_count * size_of::<i16>() <= isize::MAX`.
+                                                        unsafe {
+                                                            let l = f32::from(ptr::read_unaligned(
+                                                                i16_ptr.add(base),
+                                                            )) / 32768.0;
+                                                            let r = if channels >= 2 {
+                                                                f32::from(ptr::read_unaligned(
+                                                                    i16_ptr.add(base + 1),
+                                                                )) / 32768.0
+                                                            } else {
+                                                                l
+                                                            };
+                                                            (l, r)
+                                                        }
+                                                    },
+                                                );
                                             }
                                         }
                                     }
                                 }
-                            }
-                            if !scratch.is_empty() {
-                                let _ = producer.push_i16(&scratch);
                             }
                         }
                         let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
@@ -1361,6 +1373,9 @@ impl DesktopMicManager for WindowsDesktopMicManager {
                         .ok()
                 })
                 .unwrap_or_else(|| id.clone());
+            if super::microphone::is_loopback_microphone_name(&name) {
+                continue;
+            }
             mics.push(AudioDeviceInfo {
                 is_default: default_id.as_deref() == Some(id.as_str()),
                 is_loopback: false,

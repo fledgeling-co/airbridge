@@ -89,11 +89,12 @@ fn select_input(preferred: Option<&str>) -> Result<cpal::Device, PlatformError> 
     }
 }
 
-fn microphone_name(device: &cpal::Device) -> Option<String> {
-    let desc = device.description().ok()?;
-    let name = desc.name().to_ascii_lowercase();
-    let loopback = desc.device_type() == DeviceType::Virtual
-        || name.ends_with(".monitor")
+/// Returns `true` when `name` matches a virtual loopback/monitor/tap input rather than a real
+/// microphone. Shared across platform `DesktopMicManager` implementations and `MicrophoneCapture`
+/// so listed microphones and capturable microphones stay consistent.
+pub(crate) fn is_loopback_microphone_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".monitor")
         || [
             "loopback",
             "blackhole",
@@ -102,7 +103,13 @@ fn microphone_name(device: &cpal::Device) -> Option<String> {
             "stereo mix",
         ]
         .iter()
-        .any(|tag| name.contains(tag));
+        .any(|tag| lower.contains(tag))
+}
+
+fn microphone_name(device: &cpal::Device) -> Option<String> {
+    let desc = device.description().ok()?;
+    let loopback =
+        desc.device_type() == DeviceType::Virtual || is_loopback_microphone_name(desc.name());
     (!loopback).then(|| desc.name().to_owned())
 }
 
@@ -134,9 +141,9 @@ where
                     }
                 });
             },
-            move |error| {
+            move |_error| {
+                // Real-time audio callback: record error state atomically without logging/allocating.
                 healthy.store(false, Ordering::Release);
-                tracing::warn!(%error, "Desktop microphone capture ended");
             },
             None,
         )
