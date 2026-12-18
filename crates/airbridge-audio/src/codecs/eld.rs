@@ -352,7 +352,7 @@ fn push_absolute_candidate(paths: &mut Vec<String>, candidate: &Path) {
 /// Standalone CLI binaries (e.g. `/usr/local/bin/airbridge`, `/opt/homebrew/bin/airbridge`,
 /// or `~/Downloads/airbridge`) receive an empty list so automatic probing never loads
 /// unsigned dylibs from user-writable directories.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn macos_bundle_library_candidates(exe_path: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Some(macos_dir) = exe_path.parent() else {
@@ -986,29 +986,32 @@ mod tests {
 
         // macOS bundle check must accept genuine `.app/Contents/MacOS/` binaries and reject
         // standalone CLI paths (Homebrew, /usr/local/bin, Downloads, cargo target/debug/deps).
-        let app_paths = macos_bundle_library_candidates(Path::new(
-            "/Applications/GamePods.app/Contents/MacOS/gamepods-tray",
-        ));
-        assert_eq!(
-            app_paths,
-            vec![
-                "/Applications/GamePods.app/Contents/Frameworks/libfdk-aac.2.dylib",
-                "/Applications/GamePods.app/Contents/Frameworks/libfdk-aac.dylib",
-                "/Applications/GamePods.app/Contents/MacOS/libfdk-aac.2.dylib",
-                "/Applications/GamePods.app/Contents/MacOS/libfdk-aac.dylib",
-            ]
-        );
-        for non_bundle in [
-            "/opt/homebrew/bin/airbridge",
-            "/usr/local/bin/airbridge",
-            "/Users/alice/Downloads/airbridge",
-            "/Users/alice/Downloads/GamePods.app/MacOS/airbridge",
-            "/Users/alice/Contents/MacOS/airbridge",
-        ] {
-            assert!(
-                macos_bundle_library_candidates(Path::new(non_bundle)).is_empty(),
-                "non-bundle macOS path must not auto-probe dylibs: {non_bundle}"
+        #[cfg(unix)]
+        {
+            let app_paths = macos_bundle_library_candidates(Path::new(
+                "/Applications/GamePods.app/Contents/MacOS/gamepods-tray",
+            ));
+            assert_eq!(
+                app_paths,
+                vec![
+                    "/Applications/GamePods.app/Contents/Frameworks/libfdk-aac.2.dylib",
+                    "/Applications/GamePods.app/Contents/Frameworks/libfdk-aac.dylib",
+                    "/Applications/GamePods.app/Contents/MacOS/libfdk-aac.2.dylib",
+                    "/Applications/GamePods.app/Contents/MacOS/libfdk-aac.dylib",
+                ]
             );
+            for non_bundle in [
+                "/opt/homebrew/bin/airbridge",
+                "/usr/local/bin/airbridge",
+                "/Users/alice/Downloads/airbridge",
+                "/Users/alice/Downloads/GamePods.app/MacOS/airbridge",
+                "/Users/alice/Contents/MacOS/airbridge",
+            ] {
+                assert!(
+                    macos_bundle_library_candidates(Path::new(non_bundle)).is_empty(),
+                    "non-bundle macOS path must not auto-probe dylibs: {non_bundle}"
+                );
+            }
         }
     }
 
