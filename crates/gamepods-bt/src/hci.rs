@@ -111,6 +111,7 @@ pub mod events {
     pub const MAX_SLOTS_CHANGE: u8 = 0x1B;
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
     pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
+    pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
     pub const IO_CAPABILITY_REQUEST: u8 = 0x31;
     pub const IO_CAPABILITY_RESPONSE: u8 = 0x32;
     pub const USER_CONFIRMATION_REQUEST: u8 = 0x33;
@@ -288,6 +289,10 @@ pub enum ParsedHciEvent {
         status: u8,
         handle: u16,
         enabled: u8,
+    },
+    EncryptionKeyRefreshComplete {
+        status: u8,
+        handle: u16,
     },
     CommandComplete {
         num_hci_cmd_packets: u8,
@@ -533,6 +538,12 @@ pub fn parse_hci_event(ev: &HciEvent) -> ParsedHciEvent {
             handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
             enabled: p[3],
         },
+        events::ENCRYPTION_KEY_REFRESH_COMPLETE if p.len() >= 3 => {
+            ParsedHciEvent::EncryptionKeyRefreshComplete {
+                status: p[0],
+                handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
+            }
+        }
         events::COMMAND_COMPLETE if p.len() >= 3 => ParsedHciEvent::CommandComplete {
             num_hci_cmd_packets: p[0],
             opcode: u16::from_le_bytes([p[1], p[2]]),
@@ -719,15 +730,52 @@ struct SharedState {
     ssp_auto_just_works: bool,
     /// Explicit peer currently authorized for SSP Just Works pairing and link-key persistence.
     ssp_pairing_target: Option<BdAddr>,
-    /// Monotonic generation bumped on reset, connection, disconnection, and encryption changes
-    /// so in-flight `ReadEncryptionKeySize` checks cannot authorize a stale or disconnected handle.
-    enc_generation: u64,
+    /// Per-handle encryption generations bumped on connection, disconnection, encryption changes,
+    /// and key refreshes so in-flight `ReadEncryptionKeySize` checks cannot authorize a stale
+    /// handle while unrelated handles stay unaffected.
+    enc_generations: HashMap<u16, u64>,
+    /// Monotonic counter supplying globally unique non-zero per-handle encryption generations.
+    next_enc_generation: u64,
+    /// Per-handle connection epochs for active ACL links (assigned on `ConnectionComplete`,
+    /// removed on `DisconnectionComplete` / `reset`) so upper layers detect handle reuse.
+    conn_epochs: HashMap<u16, u64>,
+    /// Monotonic counter supplying globally unique non-zero per-handle connection epochs.
+    next_conn_epoch: u64,
 }
 
 impl SharedState {
     fn is_ssp_authorized(&self, peer: BdAddr) -> bool {
         self.ssp_pairing_target == Some(peer)
             || (self.ssp_pairing_target.is_none() && self.ssp_auto_just_works)
+    }
+
+    fn bump_enc_generation(&mut self, handle: u16) -> u64 {
+        let mut next = self.next_enc_generation.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.next_enc_generation = next;
+        self.enc_generations.insert(handle, next);
+        next
+    }
+
+    fn clear_enc_generation(&mut self, handle: u16) {
+        let mut next = self.next_enc_generation.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.next_enc_generation = next;
+        self.enc_generations.remove(&handle);
+    }
+
+    fn alloc_conn_epoch(&mut self, handle: u16) -> u64 {
+        let mut next = self.next_conn_epoch.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.next_conn_epoch = next;
+        self.conn_epochs.insert(handle, next);
+        next
     }
 }
 
@@ -756,7 +804,10 @@ impl Default for SharedState {
             remote_name_target: None,
             ssp_auto_just_works: false,
             ssp_pairing_target: None,
-            enc_generation: 0,
+            enc_generations: HashMap::new(),
+            next_enc_generation: 0,
+            conn_epochs: HashMap::new(),
+            next_conn_epoch: 0,
         }
     }
 }
@@ -1077,6 +1128,25 @@ impl HciHost {
             .unwrap_or_default()
     }
 
+    /// Returns the monotonic connection epoch for an active 12-bit ACL handle, or `None` if disconnected.
+    #[must_use]
+    pub fn handle_connection_epoch(&self, handle: u16) -> Option<u64> {
+        let h = handle & 0x0FFF;
+        self.state
+            .read()
+            .ok()
+            .and_then(|s| s.conn_epochs.get(&h).copied())
+    }
+
+    /// Returns a snapshot of `(handle -> connection_epoch)` for all currently active 12-bit ACL handles.
+    #[must_use]
+    pub fn active_handle_epochs(&self) -> HashMap<u16, u64> {
+        self.state
+            .read()
+            .map(|s| s.conn_epochs.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns all currently active ACL handles for peers other than `keep_peer`.
     #[must_use]
     pub fn other_active_handles(&self, keep_peer: BdAddr) -> Vec<u16> {
@@ -1188,7 +1258,10 @@ impl HciHost {
             for (_, cancel) in s.enc_verify_cancels.drain() {
                 let _ = cancel.send(());
             }
-            s.enc_generation = s.enc_generation.wrapping_add(1);
+            s.enc_generations.clear();
+            s.next_enc_generation = s.next_enc_generation.wrapping_add(1).max(1);
+            s.conn_epochs.clear();
+            s.next_conn_epoch = s.next_conn_epoch.wrapping_add(1).max(1);
             s.classic_state = ClassicActivityState::Idle;
             s.ble_scan_mode = BleScanMode::Stopped;
             s.paging_target = None;
@@ -1220,17 +1293,21 @@ impl HciHost {
 
     /// `HCI_Read_Encryption_Key_Size` (`0x1408`) — returns the negotiated key length in octets.
     pub async fn read_encryption_key_size(&self, handle: u16) -> BtResult<u8> {
+        let h = handle & 0x0FFF;
         let ret = self
             .cmd
-            .send_command_complete(
-                opcodes::READ_ENCRYPTION_KEY_SIZE,
-                (handle & 0x0FFF).to_le_bytes().to_vec(),
-            )
+            .send_command_complete(opcodes::READ_ENCRYPTION_KEY_SIZE, h.to_le_bytes().to_vec())
             .await?;
         if ret.len() < 4 {
             return Err(BtError::Protocol(
                 "short ReadEncryptionKeySize response".into(),
             ));
+        }
+        let ret_handle = u16::from_le_bytes([ret[1], ret[2]]) & 0x0FFF;
+        if ret_handle != h {
+            return Err(BtError::Protocol(format!(
+                "ReadEncryptionKeySize handle mismatch: requested 0x{h:04X}, got 0x{ret_handle:04X}"
+            )));
         }
         Ok(ret[3])
     }
@@ -1239,15 +1316,47 @@ impl HciHost {
     /// (16 octets / 128 bits), disconnecting the handle if the key size was downgraded (KNOB).
     pub async fn verify_encryption_strength(&self, handle: u16) -> BtResult<u8> {
         let h = handle & 0x0FFF;
-        let gen_before = self.state.read().map(|s| s.enc_generation).unwrap_or(0);
+        let gen_before = {
+            let s = self
+                .state
+                .read()
+                .map_err(|_| BtError::InvalidState("HCI state lock poisoned".into()))?;
+            if !s.encrypted_handles.contains(&h) {
+                return Err(BtError::InvalidState(format!(
+                    "cannot verify encryption key size on unencrypted handle 0x{h:04X}"
+                )));
+            }
+            s.enc_generations.get(&h).copied().ok_or_else(|| {
+                BtError::InvalidState(format!(
+                    "missing encryption generation for handle 0x{h:04X}"
+                ))
+            })?
+        };
         let key_size = match self.read_encryption_key_size(h).await {
             Ok(size) => size,
             Err(err) => {
-                if let Ok(mut s) = self.state.write() {
-                    s.verified_encrypted_handles.remove(&h);
-                    s.encrypted_handles.remove(&h);
+                let still_same_gen = self
+                    .state
+                    .write()
+                    .map(|mut s| {
+                        if s.enc_generations.get(&h).copied() == Some(gen_before)
+                            && s.encrypted_handles.contains(&h)
+                        {
+                            s.verified_encrypted_handles.remove(&h);
+                            s.encrypted_handles.remove(&h);
+                            s.bump_enc_generation(h);
+                            if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
+                                let _ = cancel.send(());
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if still_same_gen {
+                    let _ = self.disconnect(h, 0x05).await;
                 }
-                let _ = self.disconnect(h, 0x05).await;
                 return Err(err);
             }
         };
@@ -1258,20 +1367,53 @@ impl HciHost {
                 min_required = MIN_ENCRYPTION_KEY_SIZE_OCTETS,
                 "rejecting downgraded Bluetooth encryption key size (KNOB defense)"
             );
-            if let Ok(mut s) = self.state.write() {
-                s.verified_encrypted_handles.remove(&h);
-                s.encrypted_handles.remove(&h);
+            let still_same_gen = self
+                .state
+                .write()
+                .map(|mut s| {
+                    if s.enc_generations.get(&h).copied() == Some(gen_before)
+                        && s.encrypted_handles.contains(&h)
+                    {
+                        s.verified_encrypted_handles.remove(&h);
+                        s.encrypted_handles.remove(&h);
+                        s.bump_enc_generation(h);
+                        if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
+                            let _ = cancel.send(());
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if still_same_gen {
+                let _ = self.disconnect(h, 0x05).await;
+                return Err(BtError::Protocol(format!(
+                    "Bluetooth encryption key size {key_size} bytes is below required minimum {MIN_ENCRYPTION_KEY_SIZE_OCTETS} bytes"
+                )));
             }
-            let _ = self.disconnect(h, 0x05).await;
-            return Err(BtError::Protocol(format!(
-                "Bluetooth encryption key size {key_size} bytes is below required minimum {MIN_ENCRYPTION_KEY_SIZE_OCTETS} bytes"
-            )));
+            return Err(BtError::InvalidState(
+                "ACL encryption state changed during key-size verification".into(),
+            ));
         }
-        if let Ok(mut s) = self.state.write() {
-            if s.enc_generation == gen_before {
-                s.encrypted_handles.insert(h);
+        let still_valid = {
+            let mut s = self
+                .state
+                .write()
+                .map_err(|_| BtError::InvalidState("HCI state lock poisoned".into()))?;
+            if s.enc_generations.get(&h).copied() == Some(gen_before)
+                && s.encrypted_handles.contains(&h)
+            {
                 s.verified_encrypted_handles.insert(h);
+                true
+            } else {
+                false
             }
+        };
+        if !still_valid {
+            return Err(BtError::InvalidState(
+                "ACL encryption state changed during key-size verification".into(),
+            ));
         }
         Ok(key_size)
     }
@@ -2116,6 +2258,7 @@ impl HciHost {
             } else {
                 s.encrypted_handles.remove(&h);
                 s.verified_encrypted_handles.remove(&h);
+                s.bump_enc_generation(h);
             }
         }
         let _host_enc_guard = enable.then(|| HostEncryptGuard {
@@ -2618,8 +2761,9 @@ async fn handle_parsed_event(
         } => {
             let h = *handle & 0x0FFF;
             if *status == 0x00 {
-                let verify_cancel_rx = if let Ok(mut s) = state.write() {
+                let verify_job = if let Ok(mut s) = state.write() {
                     s.active_handles.insert(h);
+                    s.alloc_conn_epoch(h);
                     if *link_type == 0x01 {
                         s.active_peers.insert(*addr, (h, *link_type));
                     }
@@ -2629,7 +2773,7 @@ async fn handle_parsed_event(
                     }
                     // Clear any stale encryption verification carried by a reused handle.
                     s.verified_encrypted_handles.remove(&h);
-                    s.enc_generation = s.enc_generation.wrapping_add(1);
+                    let enc_gen = s.bump_enc_generation(h);
                     if *encryption_enabled {
                         s.encrypted_handles.insert(h);
                         if !s.host_encrypting_handles.contains(&h) {
@@ -2637,7 +2781,7 @@ async fn handle_parsed_event(
                             if let Some(prev) = s.enc_verify_cancels.insert(h, cancel_tx) {
                                 let _ = prev.send(());
                             }
-                            Some(cancel_rx)
+                            Some((enc_gen, cancel_rx))
                         } else {
                             None
                         }
@@ -2651,8 +2795,14 @@ async fn handle_parsed_event(
                 } else {
                     None
                 };
-                if let Some(cancel_rx) = verify_cancel_rx {
-                    spawn_peer_encryption_key_size_check(cmd.clone(), state.clone(), h, cancel_rx);
+                if let Some((enc_gen, cancel_rx)) = verify_job {
+                    spawn_peer_encryption_key_size_check(
+                        cmd.clone(),
+                        state.clone(),
+                        h,
+                        enc_gen,
+                        cancel_rx,
+                    );
                 }
             } else if let Ok(mut s) = state.write() {
                 if s.adopting_peer == Some(*addr) {
@@ -2671,11 +2821,12 @@ async fn handle_parsed_event(
                 link_monitor.clear_handle(h);
                 if let Ok(mut s) = state.write() {
                     s.active_handles.remove(&h);
+                    s.conn_epochs.remove(&h);
                     s.active_peers.retain(|_, (ph, _)| *ph != h);
                     s.encrypted_handles.remove(&h);
                     s.verified_encrypted_handles.remove(&h);
                     s.host_encrypting_handles.remove(&h);
-                    s.enc_generation = s.enc_generation.wrapping_add(1);
+                    s.clear_enc_generation(h);
                     if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
                         let _ = cancel.send(());
                     }
@@ -2690,25 +2841,31 @@ async fn handle_parsed_event(
         } => {
             let h = *handle & 0x0FFF;
             if *status == 0x00 && *enabled != 0 {
-                let verify_cancel_rx = if let Ok(mut s) = state.write() {
+                let verify_job = if let Ok(mut s) = state.write() {
                     // Require fresh key-size verification on every EncryptionChange (including key refresh).
                     s.verified_encrypted_handles.remove(&h);
-                    s.enc_generation = s.enc_generation.wrapping_add(1);
+                    let enc_gen = s.bump_enc_generation(h);
                     s.encrypted_handles.insert(h);
                     if !s.host_encrypting_handles.contains(&h) {
                         let (cancel_tx, cancel_rx) = oneshot::channel();
                         if let Some(prev) = s.enc_verify_cancels.insert(h, cancel_tx) {
                             let _ = prev.send(());
                         }
-                        Some(cancel_rx)
+                        Some((enc_gen, cancel_rx))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some(cancel_rx) = verify_cancel_rx {
-                    spawn_peer_encryption_key_size_check(cmd.clone(), state.clone(), h, cancel_rx);
+                if let Some((enc_gen, cancel_rx)) = verify_job {
+                    spawn_peer_encryption_key_size_check(
+                        cmd.clone(),
+                        state.clone(),
+                        h,
+                        enc_gen,
+                        cancel_rx,
+                    );
                 }
             } else {
                 let was_encrypted = state
@@ -2717,7 +2874,7 @@ async fn handle_parsed_event(
                         if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
                             let _ = cancel.send(());
                         }
-                        s.enc_generation = s.enc_generation.wrapping_add(1);
+                        s.bump_enc_generation(h);
                         s.verified_encrypted_handles.remove(&h);
                         s.encrypted_handles.remove(&h)
                     })
@@ -2742,6 +2899,60 @@ async fn handle_parsed_event(
                         }
                     });
                 }
+            }
+        }
+        ParsedHciEvent::EncryptionKeyRefreshComplete { status, handle } => {
+            let h = *handle & 0x0FFF;
+            if *status == 0x00 {
+                let verify_job = if let Ok(mut s) = state.write() {
+                    s.verified_encrypted_handles.remove(&h);
+                    let enc_gen = s.bump_enc_generation(h);
+                    s.encrypted_handles.insert(h);
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    if let Some(prev) = s.enc_verify_cancels.insert(h, cancel_tx) {
+                        let _ = prev.send(());
+                    }
+                    Some((enc_gen, cancel_rx))
+                } else {
+                    None
+                };
+                if let Some((enc_gen, cancel_rx)) = verify_job {
+                    spawn_peer_encryption_key_size_check(
+                        cmd.clone(),
+                        state.clone(),
+                        h,
+                        enc_gen,
+                        cancel_rx,
+                    );
+                }
+            } else {
+                if let Ok(mut s) = state.write() {
+                    if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
+                        let _ = cancel.send(());
+                    }
+                    s.bump_enc_generation(h);
+                    s.verified_encrypted_handles.remove(&h);
+                    s.encrypted_handles.remove(&h);
+                }
+                warn!(
+                    handle = h,
+                    status = *status,
+                    "Bluetooth encryption key refresh failed; terminating ACL link"
+                );
+                let cmd_clone = cmd.clone();
+                tokio::spawn(async move {
+                    let mut params = Vec::with_capacity(3);
+                    params.extend_from_slice(&h.to_le_bytes());
+                    params.push(0x05); // Authentication Failure
+                    if let Err(e) = cmd_clone
+                        .send_command_status(opcodes::DISCONNECT, params)
+                        .await
+                    {
+                        warn!(
+                            "failed to disconnect handle 0x{h:04X} after EncryptionKeyRefreshComplete failure: {e}"
+                        );
+                    }
+                });
             }
         }
         ParsedHciEvent::InquiryComplete { .. } => {
@@ -2956,13 +3167,44 @@ async fn handle_parsed_event(
                 .read()
                 .map(|s| s.is_ssp_authorized(*addr))
                 .unwrap_or(false);
-            if *key_type == LINK_KEY_TYPE_DEBUG_COMBINATION {
-                warn!(peer = %addr, "refusing to persist SSP Debug Combination Key (type 0x03)");
-            } else if !authorized {
-                warn!(
-                    peer = %addr,
-                    "refusing to persist unsolicited LinkKeyNotification (peer not authorized for pairing)"
-                );
+            if *key_type == LINK_KEY_TYPE_DEBUG_COMBINATION || !authorized {
+                if *key_type == LINK_KEY_TYPE_DEBUG_COMBINATION {
+                    warn!(
+                        peer = %addr,
+                        "refusing SSP Debug Combination Key (type 0x03); terminating active ACL link"
+                    );
+                } else {
+                    warn!(
+                        peer = %addr,
+                        "refusing unsolicited LinkKeyNotification (peer not authorized for pairing); terminating active ACL link"
+                    );
+                }
+                let active_handle = state.write().ok().and_then(|mut s| {
+                    let h = s.active_peers.get(addr).map(|&(h, _)| h)?;
+                    if let Some(cancel) = s.enc_verify_cancels.remove(&h) {
+                        let _ = cancel.send(());
+                    }
+                    s.encrypted_handles.remove(&h);
+                    s.verified_encrypted_handles.remove(&h);
+                    s.bump_enc_generation(h);
+                    Some(h)
+                });
+                if let Some(h) = active_handle {
+                    let cmd_clone = cmd.clone();
+                    tokio::spawn(async move {
+                        let mut params = Vec::with_capacity(3);
+                        params.extend_from_slice(&h.to_le_bytes());
+                        params.push(0x05); // Authentication Failure
+                        if let Err(e) = cmd_clone
+                            .send_command_status(opcodes::DISCONNECT, params)
+                            .await
+                        {
+                            warn!(
+                                "failed to disconnect handle 0x{h:04X} after rejected LinkKeyNotification: {e}"
+                            );
+                        }
+                    });
+                }
             } else if let Some(ks) = keystore {
                 let local_addr = state.read().map(|s| s.local_addr).unwrap_or(BdAddr::ZERO);
                 if let Err(e) = ks.put(local_addr, *addr, *key, *key_type, None) {
@@ -3004,6 +3246,7 @@ fn spawn_peer_encryption_key_size_check(
     cmd: HciCmdClient,
     state: Arc<RwLock<SharedState>>,
     handle: u16,
+    expected_gen: u64,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
     tokio::spawn(async move {
@@ -3012,7 +3255,10 @@ fn spawn_peer_encryption_key_size_check(
             Err(oneshot::error::TryRecvError::Empty)
         ) || !state
             .read()
-            .map(|s| s.encrypted_handles.contains(&handle))
+            .map(|s| {
+                s.encrypted_handles.contains(&handle)
+                    && s.enc_generations.get(&handle).copied() == Some(expected_gen)
+            })
             .unwrap_or(false)
         {
             return;
@@ -3027,25 +3273,22 @@ fn spawn_peer_encryption_key_size_check(
             ) => r,
         };
 
-        if !matches!(
-            cancel_rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ) {
-            return;
-        }
-        if let Ok(mut s) = state.write() {
-            s.enc_verify_cancels.remove(&handle);
-        }
-
         let reject_reason = match res {
             Ok(ret) if ret.len() >= 4 => {
-                let key_size = ret[3];
-                if key_size < MIN_ENCRYPTION_KEY_SIZE_OCTETS {
+                let ret_handle = u16::from_le_bytes([ret[1], ret[2]]) & 0x0FFF;
+                if ret_handle != handle {
                     Some(format!(
-                        "rejecting downgraded peer-initiated Bluetooth encryption key size ({key_size} < {MIN_ENCRYPTION_KEY_SIZE_OCTETS}, KNOB defense)"
+                        "ReadEncryptionKeySize handle mismatch (requested 0x{handle:04X}, got 0x{ret_handle:04X}) during peer-initiated encryption check; failing closed"
                     ))
                 } else {
-                    None
+                    let key_size = ret[3];
+                    if key_size < MIN_ENCRYPTION_KEY_SIZE_OCTETS {
+                        Some(format!(
+                            "rejecting downgraded peer-initiated Bluetooth encryption key size ({key_size} < {MIN_ENCRYPTION_KEY_SIZE_OCTETS}, KNOB defense)"
+                        ))
+                    } else {
+                        None
+                    }
                 }
             }
             Ok(ret) => Some(format!(
@@ -3057,13 +3300,34 @@ fn spawn_peer_encryption_key_size_check(
             )),
         };
 
-        if let Some(reason) = reject_reason {
-            let should_disconnect = if let Ok(mut s) = state.write() {
+        let should_disconnect = if let Ok(mut s) = state.write() {
+            if !matches!(
+                cancel_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) || s.enc_generations.get(&handle).copied() != Some(expected_gen)
+            {
+                return;
+            }
+            s.enc_verify_cancels.remove(&handle);
+
+            if reject_reason.is_some() {
                 s.verified_encrypted_handles.remove(&handle);
-                s.encrypted_handles.remove(&handle)
+                let was_encrypted = s.encrypted_handles.remove(&handle);
+                if was_encrypted {
+                    s.bump_enc_generation(handle);
+                }
+                was_encrypted
             } else {
+                if s.encrypted_handles.contains(&handle) {
+                    s.verified_encrypted_handles.insert(handle);
+                }
                 false
-            };
+            }
+        } else {
+            false
+        };
+
+        if let Some(reason) = reject_reason {
             if should_disconnect {
                 warn!(handle, "{reason}");
                 let mut params = Vec::with_capacity(3);
@@ -3074,10 +3338,6 @@ fn spawn_peer_encryption_key_size_check(
                         "failed to disconnect handle 0x{handle:04X} after peer encryption verification failure: {e}"
                     );
                 }
-            }
-        } else if let Ok(mut s) = state.write() {
-            if s.encrypted_handles.contains(&handle) {
-                s.verified_encrypted_handles.insert(handle);
             }
         }
     });

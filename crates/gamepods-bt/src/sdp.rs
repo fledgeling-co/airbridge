@@ -421,6 +421,7 @@ impl SdpServer {
                 break;
             }
         }
+        let _ = channel.close().await;
     }
 
     fn handle_service_search(&self, tx_id: u16, params: &[u8], max_pdu_len: usize) -> Vec<u8> {

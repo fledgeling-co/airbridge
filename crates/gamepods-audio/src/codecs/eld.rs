@@ -15,9 +15,12 @@
 //!   `Path::is_absolute()`.
 //! - On macOS, user-writable Homebrew / `/usr/local` directories and `GAMEPODS_FDK_AAC_PATH`
 //!   are never probed in production builds.
-//! - On Windows, dynamic loading uses `LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`,
-//!   and [`harden_process_dll_search_order`] locks the process DLL search path to `System32`
-//!   at startup via `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+//! - On Windows, dynamic loading validates local drive-letter absolute paths (rejecting UNC
+//!   shares and device paths), uses `LOAD_LIBRARY_SEARCH_SYSTEM32` so transitive DLLs cannot be
+//!   hijacked from user-writable directories, resolves `System32` via `GetSystemDirectoryW`, only
+//!   auto-probes `current_exe().parent()` inside administrator-protected `Program Files` roots,
+//!   and [`harden_process_dll_search_order`] locks the process DLL search path via
+//!   `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` and `SetDllDirectoryW("")`.
 
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -135,17 +138,21 @@ struct FdkSymbols {
 
 /// Hardens the OS dynamic library search path at process startup.
 ///
-/// On Windows, calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` so implicit or
-/// delayed DLL loads cannot be hijacked via the current working directory or `PATH`.
+/// On Windows, calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` and
+/// `SetDllDirectoryW("")` so implicit, delayed, or legacy DLL loads cannot be hijacked via the
+/// current working directory or `PATH`.
 /// On macOS/Linux, this is a safe no-op returning `true`.
 pub fn harden_process_dll_search_order() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::System::LibraryLoader::{
-            SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
         };
-        // SAFETY: Restricts default Windows DLL search directories to System32 only.
-        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
+        // SAFETY: Restricts default Windows DLL search directories to System32 only and strips
+        // the current working directory from the legacy DLL search path.
+        let default_ok = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok();
+        let dir_ok = unsafe { SetDllDirectoryW(windows::core::w!("")) }.is_ok();
+        default_ok && dir_ok
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -202,8 +209,133 @@ pub struct EldAvailability {
     pub searched_candidates: Vec<String>,
 }
 
+/// Returns `true` only for local Windows drive-letter absolute paths (`C:\...`, `C:/...`, or
+/// `\\?\C:\...`). Rejects UNC shares (`\\server\share\...`, `\\?\UNC\...`), device namespace
+/// paths (`\\.\...`), drive-relative paths (`C:foo.dll`), root-relative paths (`\foo.dll`),
+/// relative paths, and bare filenames.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_safe_windows_absolute_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+        let mut comps = Path::new(path).components();
+        let Some(Component::Prefix(prefix)) = comps.next() else {
+            return false;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+            return false;
+        }
+        if !matches!(comps.next(), Some(Component::RootDir)) {
+            return false;
+        }
+        comps.next().is_some()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            let rb = rest.as_bytes();
+            rb.len() > 3
+                && rb[0].is_ascii_alphabetic()
+                && rb[1] == b':'
+                && rb[2] == b'\\'
+                && rb[3..].iter().any(|&b| b != b'\\')
+        } else {
+            let bytes = path.as_bytes();
+            bytes.len() > 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+                && bytes[3..].iter().any(|&b| b != b'\\' && b != b'/')
+        }
+    }
+}
+
+fn is_valid_library_path(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        path.is_absolute() && path.to_str().is_some_and(is_safe_windows_absolute_path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.is_absolute()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system32_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    // SAFETY: Standard Win32 query for required UTF-16 buffer length (including NUL terminator).
+    let required = unsafe { GetSystemDirectoryW(None) } as usize;
+    if required == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; required];
+    // SAFETY: `buf` has capacity `required` UTF-16 code units.
+    let written = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if written == 0 || written >= buf.len() {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&buf[..written]));
+    is_valid_library_path(&path).then_some(path)
+}
+
+/// Returns sibling FDK-AAC DLL candidates for `exe_path` ONLY when `exe_path` is a safe local
+/// Windows path whose parent directory resides inside an administrator-protected `Program Files`
+/// directory on `os_drive` (`<drive>:\Program Files\...` or `<drive>:\Program Files (x86)\...`).
+///
+/// Standalone executables in user-writable folders (such as `Downloads`, `Temp`, or `Desktop`)
+/// receive an empty list so automatic probing never loads attacker-planted sibling DLLs.
+#[cfg(any(target_os = "windows", test))]
+fn windows_protected_exe_library_candidates(exe_path: &str, os_drive: char) -> Vec<String> {
+    if !os_drive.is_ascii_alphabetic() || !is_safe_windows_absolute_path(exe_path) {
+        return Vec::new();
+    }
+    let (prefix, body) = match exe_path.strip_prefix(r"\\?\") {
+        Some(rest) => (r"\\?\", rest),
+        None => ("", exe_path),
+    };
+    let normalized = body.replace('/', "\\");
+    let Some((parent, file_name)) = normalized.rsplit_once('\\') else {
+        return Vec::new();
+    };
+    if file_name.is_empty() {
+        return Vec::new();
+    }
+    // Reject any dot/parent-dir traversal segments before prefix matching.
+    if normalized
+        .split('\\')
+        .skip(1)
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return Vec::new();
+    }
+
+    let drive = os_drive.to_ascii_lowercase();
+    let parent_lower = parent.to_ascii_lowercase();
+    let pf_prefix = format!("{drive}:\\program files\\");
+    let pf86_prefix = format!("{drive}:\\program files (x86)\\");
+    if !parent_lower.starts_with(&pf_prefix) && !parent_lower.starts_with(&pf86_prefix) {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(3);
+    for name in ["fdk-aac-2.dll", "libfdk-aac-2.dll", "libfdk-aac.dll"] {
+        let candidate = format!("{prefix}{parent}\\{name}");
+        if is_safe_windows_absolute_path(&candidate) && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 fn push_absolute_candidate(paths: &mut Vec<String>, candidate: &Path) {
-    if candidate.is_absolute() {
+    if is_valid_library_path(candidate) {
         let s = candidate.to_string_lossy().into_owned();
         if !s.is_empty() && !paths.contains(&s) {
             paths.push(s);
@@ -265,20 +397,21 @@ pub fn candidate_library_paths(explicit_path: Option<&Path>) -> Vec<String> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(sys_root) = std::env::var("SystemRoot") {
-            let root = Path::new(sys_root.trim());
-            if root.is_absolute() {
-                let sys32 = root.join("System32");
-                for name in ["fdk-aac-2.dll", "libfdk-aac-2.dll", "libfdk-aac.dll"] {
-                    push_absolute_candidate(&mut paths, &sys32.join(name));
-                }
+        if let Some(sys32) = windows_system32_dir() {
+            for name in ["fdk-aac-2.dll", "libfdk-aac-2.dll", "libfdk-aac.dll"] {
+                push_absolute_candidate(&mut paths, &sys32.join(name));
             }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                if dir.is_absolute() {
-                    for name in ["fdk-aac-2.dll", "libfdk-aac-2.dll", "libfdk-aac.dll"] {
-                        push_absolute_candidate(&mut paths, &dir.join(name));
+            let os_drive = sys32.to_str().and_then(|s| {
+                let rest = s.strip_prefix(r"\\?\").unwrap_or(s);
+                rest.chars().next().filter(|c| c.is_ascii_alphabetic())
+            });
+            if let (Some(drive), Ok(exe)) = (os_drive, std::env::current_exe()) {
+                let exe = exe.canonicalize().unwrap_or(exe);
+                if let Some(exe_str) = exe.to_str() {
+                    for candidate in windows_protected_exe_library_candidates(exe_str, drive) {
+                        if !paths.contains(&candidate) {
+                            paths.push(candidate);
+                        }
                     }
                 }
             }
@@ -316,20 +449,19 @@ pub fn candidate_library_paths(explicit_path: Option<&Path>) -> Vec<String> {
 }
 
 unsafe fn open_validated_library(candidate: &Path) -> Result<Library, String> {
-    if !candidate.is_absolute() {
+    if !is_valid_library_path(candidate) {
         return Err(format!(
-            "refusing to load non-absolute FDK-AAC library path: {}",
+            "refusing to load non-absolute or untrusted FDK-AAC library path: {}",
             candidate.display()
         ));
     }
 
     #[cfg(target_os = "windows")]
     {
-        use libloading::os::windows::{
-            Library as WinLibrary, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        };
-        let flags = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
-        WinLibrary::load_with_flags(candidate, flags)
+        use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        // Load only from the validated full path and restrict transitive DLL resolution to
+        // System32 so co-located DLLs in writable directories can never be hijacked.
+        WinLibrary::load_with_flags(candidate, LOAD_LIBRARY_SEARCH_SYSTEM32)
             .map(Library::from)
             .map_err(|e| e.to_string())
     }
@@ -344,10 +476,10 @@ fn load_fdk_library(
     explicit_path: Option<&Path>,
 ) -> Result<(Library, FdkSymbols, String), (String, Vec<String>)> {
     if let Some(p) = explicit_path {
-        if !p.is_absolute() {
+        if !is_valid_library_path(p) {
             return Err((
                 format!(
-                    "explicit FDK-AAC library path must be absolute, rejected: {}",
+                    "explicit FDK-AAC library path must be a local absolute path, rejected: {}",
                     p.display()
                 ),
                 Vec::new(),
@@ -360,7 +492,7 @@ fn load_fdk_library(
 
     for candidate in &candidates {
         let path = Path::new(candidate);
-        if !path.is_absolute() {
+        if !is_valid_library_path(path) {
             continue;
         }
         // SAFETY: Loading a validated absolute FDK-AAC path with hardened OS search flags.
@@ -579,9 +711,9 @@ impl FdkEncoder {
         path: Option<&Path>,
     ) -> Result<Self, CodecError> {
         if let Some(explicit) = path {
-            if !explicit.is_absolute() {
+            if !is_valid_library_path(explicit) {
                 return Err(CodecError::InvalidConfig(format!(
-                    "FDK-AAC library_path must be an absolute path, got: {}",
+                    "FDK-AAC library_path must be a local absolute path, got: {}",
                     explicit.display()
                 )));
             }
@@ -894,6 +1026,80 @@ mod tests {
         };
         let err = EldEncoder::new(cfg).unwrap_err();
         assert!(matches!(err, CodecError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn windows_unc_device_and_relative_paths_are_rejected() {
+        for rejected in [
+            r"\\evil\share\fdk-aac-2.dll",
+            r"\\?\UNC\evil\share\fdk.dll",
+            r"\\.\C:\Windows\System32\fdk-aac-2.dll",
+            r"\\.\pipe\fdk-aac",
+            r"C:fdk-aac-2.dll",
+            r"\Windows\System32\fdk-aac-2.dll",
+            "fdk-aac-2.dll",
+            "./fdk-aac-2.dll",
+            r"C:\",
+            r"\\?\C:\",
+            "",
+        ] {
+            assert!(
+                !is_safe_windows_absolute_path(rejected),
+                "expected unsafe Windows path to be rejected: {rejected}"
+            );
+        }
+
+        for accepted in [
+            r"C:\Windows\System32\fdk-aac-2.dll",
+            "C:/Program Files/GamePods/fdk-aac-2.dll",
+            r"\\?\C:\Program Files\GamePods\fdk-aac-2.dll",
+        ] {
+            assert!(
+                is_safe_windows_absolute_path(accepted),
+                "expected local Windows drive-letter path to be accepted: {accepted}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_writable_exe_dirs_are_not_auto_probed() {
+        for untrusted in [
+            r"C:\Users\Alice\Downloads\gamepods-core.exe",
+            r"C:\Users\Alice\Desktop\gamepods-core.exe",
+            r"C:\Temp\gamepods-core.exe",
+            r"C:\Program Files Evil\GamePods\gamepods-core.exe",
+            r"C:\Program Files\..\Users\Alice\Downloads\gamepods-core.exe",
+            r"\\evil\share\Program Files\GamePods\gamepods-core.exe",
+            r"D:\Program Files\GamePods\gamepods-core.exe",
+        ] {
+            assert!(
+                windows_protected_exe_library_candidates(untrusted, 'C').is_empty(),
+                "untrusted Windows executable directory must not be auto-probed: {untrusted}"
+            );
+        }
+
+        assert_eq!(
+            windows_protected_exe_library_candidates(
+                r"C:\Program Files\GamePods\gamepods-core.exe",
+                'C'
+            ),
+            vec![
+                r"C:\Program Files\GamePods\fdk-aac-2.dll",
+                r"C:\Program Files\GamePods\libfdk-aac-2.dll",
+                r"C:\Program Files\GamePods\libfdk-aac.dll",
+            ]
+        );
+        assert_eq!(
+            windows_protected_exe_library_candidates(
+                r"\\?\C:\Program Files (x86)\GamePods\gamepods-core.exe",
+                'C'
+            ),
+            vec![
+                r"\\?\C:\Program Files (x86)\GamePods\fdk-aac-2.dll",
+                r"\\?\C:\Program Files (x86)\GamePods\libfdk-aac-2.dll",
+                r"\\?\C:\Program Files (x86)\GamePods\libfdk-aac.dll",
+            ]
+        );
     }
 
     #[test]

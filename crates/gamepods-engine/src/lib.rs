@@ -42,8 +42,8 @@ pub struct RealtimeAudioProcessResult {
 }
 
 /// Hardens the current process DLL search order (on Windows calls
-/// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)`
-/// and `SetDllDirectoryW("")`) to prevent CWD DLL hijacking before loading optional codecs.
+/// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` and `SetDllDirectoryW("")`)
+/// to prevent CWD and `PATH` DLL hijacking before loading optional codecs.
 #[must_use]
 pub fn harden_process_dll_search_order() -> bool {
     gamepods_audio::codecs::eld::harden_process_dll_search_order()
@@ -193,9 +193,11 @@ pub async fn soft_restart_stream_with_game_mode(
 /// `550 ms` post-`AVDTP START` `AACP 0x0B` activation, and selective controller teardown.
 #[derive(Default)]
 pub struct DirectUsbSession {
+    // Rust drops struct fields in declaration order: keep `stream` before `controller`
+    // so an implicit drop tears down AVDTP/ACL before shutting down HCI/L2CAP.
+    pub stream: Option<DirectStream>,
     pub controller: Option<DirectController>,
     pub opened_vid_pid: Option<String>,
-    pub stream: Option<DirectStream>,
     pub last_peer: Option<BdAddr>,
     pub key_path: PathBuf,
 }

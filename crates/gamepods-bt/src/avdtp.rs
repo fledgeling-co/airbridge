@@ -114,11 +114,8 @@ impl AvdtpSignal {
 
     /// Decode a single-packet AVDTP signaling PDU.
     pub fn from_bytes(raw: &[u8]) -> BtResult<Self> {
-        if raw.len() < 2 {
-            return Err(BtError::Avdtp(format!(
-                "truncated AVDTP signal ({} bytes)",
-                raw.len()
-            )));
+        if raw.is_empty() {
+            return Err(BtError::Avdtp("empty AVDTP signal".into()));
         }
         let tx_label = (raw[0] >> 4) & 0x0F;
         let pkt_type = (raw[0] >> 2) & 0x03;
@@ -128,6 +125,20 @@ impl AvdtpSignal {
             )));
         }
         let msg_type = MessageType::from_bits(raw[0] & 0x03);
+        if raw.len() == 1 && msg_type == MessageType::GeneralReject {
+            return Ok(Self {
+                tx_label,
+                msg_type,
+                signal_id: 0,
+                params: Vec::new(),
+            });
+        }
+        if raw.len() < 2 {
+            return Err(BtError::Avdtp(format!(
+                "truncated AVDTP signal ({} bytes)",
+                raw.len()
+            )));
+        }
         let signal_id = raw[1] & 0x3F;
         Ok(Self {
             tx_label,

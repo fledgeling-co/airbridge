@@ -111,19 +111,24 @@ pub fn relative_head_pose_deg(
     ref_pitch_rad: f64,
     ref_roll_rad: f64,
 ) -> SpatialPose {
-    let mut dyaw = (raw_yaw_rad - ref_yaw_rad).to_degrees();
-    while dyaw > 180.0 {
-        dyaw -= 360.0;
+    if !raw_yaw_rad.is_finite()
+        || !raw_pitch_rad.is_finite()
+        || !raw_roll_rad.is_finite()
+        || !ref_yaw_rad.is_finite()
+        || !ref_pitch_rad.is_finite()
+        || !ref_roll_rad.is_finite()
+    {
+        return SpatialPose::default();
     }
-    while dyaw < -180.0 {
-        dyaw += 360.0;
+    let dyaw_raw = (raw_yaw_rad - ref_yaw_rad).to_degrees();
+    let dpitch_raw = (raw_pitch_rad - ref_pitch_rad).to_degrees();
+    let droll_raw = (raw_roll_rad - ref_roll_rad).to_degrees();
+    if !dyaw_raw.is_finite() || !dpitch_raw.is_finite() || !droll_raw.is_finite() {
+        return SpatialPose::default();
     }
-    let dpitch = (raw_pitch_rad - ref_pitch_rad)
-        .to_degrees()
-        .clamp(-90.0, 90.0);
-    let droll = (raw_roll_rad - ref_roll_rad)
-        .to_degrees()
-        .clamp(-90.0, 90.0);
+    let dyaw = (dyaw_raw + 180.0).rem_euclid(360.0) - 180.0;
+    let dpitch = dpitch_raw.clamp(-90.0, 90.0);
+    let droll = ((droll_raw + 180.0).rem_euclid(360.0) - 180.0).clamp(-90.0, 90.0);
     SpatialPose {
         yaw_deg: dyaw as f32,
         pitch_deg: dpitch as f32,
@@ -298,6 +303,68 @@ mod tests {
             0.0,
         );
         assert!((wrap_left.yaw_deg + 20.0).abs() < 0.05);
+
+        // Roll wrap-around across +180/-180: +20° from +170° to -170° -> +20° roll (not clamped to -90°).
+        let roll_wrap = relative_head_pose_deg(
+            0.0,
+            0.0,
+            (-170.0_f64).to_radians(),
+            0.0,
+            0.0,
+            170.0_f64.to_radians(),
+        );
+        assert!((roll_wrap.roll_deg - 20.0).abs() < 0.05);
+
+        let roll_wrap_neg = relative_head_pose_deg(
+            0.0,
+            0.0,
+            170.0_f64.to_radians(),
+            0.0,
+            0.0,
+            (-170.0_f64).to_radians(),
+        );
+        assert!((roll_wrap_neg.roll_deg + 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn relative_head_pose_guards_non_finite_and_extreme_values_in_o1() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                relative_head_pose_deg(bad, 0.0, 0.0, 0.0, 0.0, 0.0),
+                SpatialPose::default()
+            );
+            assert_eq!(
+                relative_head_pose_deg(0.0, bad, 0.0, 0.0, 0.0, 0.0),
+                SpatialPose::default()
+            );
+            assert_eq!(
+                relative_head_pose_deg(0.0, 0.0, bad, 0.0, 0.0, 0.0),
+                SpatialPose::default()
+            );
+            assert_eq!(
+                relative_head_pose_deg(0.0, 0.0, 0.0, bad, 0.0, 0.0),
+                SpatialPose::default()
+            );
+            assert_eq!(
+                relative_head_pose_deg(0.0, 0.0, 0.0, 0.0, bad, 0.0),
+                SpatialPose::default()
+            );
+            assert_eq!(
+                relative_head_pose_deg(0.0, 0.0, 0.0, 0.0, 0.0, bad),
+                SpatialPose::default()
+            );
+        }
+
+        // Overflowing delta returns default pose instead of NaN/inf.
+        assert_eq!(
+            relative_head_pose_deg(f64::MAX, 0.0, 0.0, -f64::MAX, 0.0, 0.0),
+            SpatialPose::default()
+        );
+
+        // Huge finite angle completes in O(1) and lands within [-180, 180) and [-90, 90].
+        let huge = relative_head_pose_deg(1e12, 0.0, -1e12, 0.0, 0.0, 0.0);
+        assert!(huge.yaw_deg.is_finite() && (-180.0..=180.0).contains(&huge.yaw_deg));
+        assert!(huge.roll_deg.is_finite() && (-90.0..=90.0).contains(&huge.roll_deg));
     }
 
     #[test]

@@ -612,6 +612,20 @@ fn spawn_avrcp_loop(
                 continue;
             }
 
+            if frame.is_response && frame.ipid {
+                debug!(
+                    tx_label = frame.tx_label,
+                    pid = format_args!("0x{:04X}", frame.pid),
+                    "received AVCTP IPID response; failing pending transaction"
+                );
+                let _ = pending.lock().await.remove(&frame.tx_label);
+                let mut tracked = outbound_vol_notify_tx.lock().await;
+                if *tracked == Some(frame.tx_label) {
+                    *tracked = None;
+                }
+                continue;
+            }
+
             let parsed = match parse_avc_payload(&frame.avc_payload) {
                 Ok(m) => m,
                 Err(e) => {
@@ -632,17 +646,17 @@ fn spawn_avrcp_loop(
                         && params.len() >= 2
                         && params[0] == event_id::VOLUME_CHANGED
                     {
-                        let vol = params[1] & 0x7F;
-                        let interim = c == ctype::INTERIM;
-                        let _ = events_tx.try_send(AvrcpEvent::VolumeChanged {
-                            volume: vol,
-                            normalized: avrcp_volume_to_normalized(vol),
-                            interim,
-                        });
-                        if c == ctype::CHANGED {
-                            // Per AVRCP spec, notification completes on CHANGED; clear tracked label.
-                            let mut tracked = outbound_vol_notify_tx.lock().await;
-                            if *tracked == Some(frame.tx_label) {
+                        let mut tracked = outbound_vol_notify_tx.lock().await;
+                        if *tracked == Some(frame.tx_label) {
+                            let vol = params[1] & 0x7F;
+                            let interim = c == ctype::INTERIM;
+                            let _ = events_tx.try_send(AvrcpEvent::VolumeChanged {
+                                volume: vol,
+                                normalized: avrcp_volume_to_normalized(vol),
+                                interim,
+                            });
+                            if c == ctype::CHANGED {
+                                // Per AVRCP spec, notification completes on CHANGED; clear tracked label.
                                 *tracked = None;
                             }
                         }

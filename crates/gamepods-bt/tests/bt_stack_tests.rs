@@ -5076,26 +5076,39 @@ async fn create_connection_recovers_from_0x0c_command_disallowed_by_cancelling_a
     host.shutdown().await;
 }
 
-/// Runs a real `HCI_Read_Encryption_Key_Size(16)` handshake over `MemoryTransport` so `host`
-/// marks `handle` as verified-encrypted (Security Mode 4) for L2CAP/AVDTP/AVRCP/IMU tests.
+/// Runs a real `HCI_Set_Connection_Encryption` -> `EncryptionChange` -> `HCI_Read_Encryption_Key_Size(16)`
+/// handshake over `MemoryTransport` so `host` marks `handle` as verified-encrypted (Security Mode 4)
+/// for L2CAP/AVDTP/AVRCP/IMU tests.
 async fn encrypt_mock_handle(host: &Arc<HciHost>, ctrl: &mut MockControllerEndpoint, handle: u16) {
-    let verify_fut = host.verify_encryption_strength(handle);
+    let enc_fut = host.set_connection_encryption(handle, true, Duration::from_secs(2));
     let reply_fut = async {
         while let Some(msg) = ctrl.recv().await {
             if let MockHostTx::Command(cmd) = msg {
-                if cmd.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
-                    let mut ret = vec![0x00];
-                    ret.extend_from_slice(&handle.to_le_bytes());
-                    ret.push(16);
-                    ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
-                        .unwrap();
-                    break;
+                match cmd.opcode {
+                    opcodes::SET_CONNECTION_ENCRYPTION => {
+                        ctrl.send_event(ev_command_status(cmd.opcode, 0x00))
+                            .unwrap();
+                        let mut enc = vec![0x00];
+                        enc.extend_from_slice(&handle.to_le_bytes());
+                        enc.push(0x01);
+                        ctrl.send_event(HciEvent::new(events::ENCRYPTION_CHANGE, enc))
+                            .unwrap();
+                    }
+                    opcodes::READ_ENCRYPTION_KEY_SIZE => {
+                        let mut ret = vec![0x00];
+                        ret.extend_from_slice(&handle.to_le_bytes());
+                        ret.push(16);
+                        ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+                            .unwrap();
+                        break;
+                    }
+                    _ => {}
                 }
             }
         }
     };
-    let (res, ()) = tokio::join!(verify_fut, reply_fut);
-    assert_eq!(res.unwrap(), 16);
+    let (res, ()) = tokio::join!(enc_fut, reply_fut);
+    assert!(res.unwrap());
     assert!(host.is_link_encrypted(handle));
 }
 
@@ -5520,4 +5533,864 @@ fn link_monitor_disabled_afh_mode_does_not_flag_congestion() {
     let rf = gamepods_bt::link_monitor::RfHealthSnapshot::from_link_health(&health, false);
     assert_eq!(rf.afh_active_channels, None);
     assert!(!rf.assessment.congested);
+}
+
+#[tokio::test]
+async fn hci_encryption_key_refresh_complete_re_verifies_and_disconnects_on_weak_or_failed_refresh()
+{
+    // 1. Parse check for HCI_Encryption_Key_Refresh_Complete (0x30).
+    let raw = HciEvent::new(
+        events::ENCRYPTION_KEY_REFRESH_COMPLETE,
+        vec![0x00, 0x41, 0xF0],
+    );
+    assert_eq!(
+        parse_hci_event(&raw),
+        ParsedHciEvent::EncryptionKeyRefreshComplete {
+            status: 0x00,
+            handle: 0x0041,
+        }
+    );
+
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let handle: u16 = 0x0041;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    assert!(host.is_link_encrypted(handle));
+
+    // 2. Key refresh with status 0x00 must clear verified state immediately and require fresh
+    //    READ_ENCRYPTION_KEY_SIZE; strong key (16) restores verified state.
+    let mut kr_ok = vec![0x00];
+    kr_ok.extend_from_slice(&handle.to_le_bytes());
+    ctrl.send_event(HciEvent::new(
+        events::ENCRYPTION_KEY_REFRESH_COMPLETE,
+        kr_ok.clone(),
+    ))
+    .unwrap();
+
+    let cmd = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    return c;
+                }
+            }
+        }
+    })
+    .await
+    .expect("EncryptionKeyRefreshComplete(0x00) must issue READ_ENCRYPTION_KEY_SIZE");
+    assert!(
+        !host.is_link_encrypted(handle),
+        "verified state must remain cleared until fresh key-size check completes"
+    );
+
+    let mut ret_strong = vec![0x00];
+    ret_strong.extend_from_slice(&handle.to_le_bytes());
+    ret_strong.push(16);
+    ctrl.send_event(ev_command_complete(cmd.opcode, &ret_strong))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !host.is_link_encrypted(handle) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("strong 16-byte key refresh should re-verify handle");
+
+    // 3. Key refresh with downgraded key size (7) must fail closed and send HCI_Disconnect(0x05).
+    ctrl.send_event(HciEvent::new(
+        events::ENCRYPTION_KEY_REFRESH_COMPLETE,
+        kr_ok,
+    ))
+    .unwrap();
+    let cmd2 = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    return c;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected READ_ENCRYPTION_KEY_SIZE after second key refresh");
+    let mut ret_weak = vec![0x00];
+    ret_weak.extend_from_slice(&handle.to_le_bytes());
+    ret_weak.push(7);
+    ctrl.send_event(ev_command_complete(cmd2.opcode, &ret_weak))
+        .unwrap();
+
+    let disc_cmd = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::DISCONNECT {
+                    return c;
+                }
+            }
+        }
+    })
+    .await
+    .expect("downgraded key after EncryptionKeyRefreshComplete must trigger HCI_Disconnect");
+    assert_eq!(
+        u16::from_le_bytes([disc_cmd.params[0], disc_cmd.params[1]]),
+        handle
+    );
+    assert_eq!(disc_cmd.params[2], 0x05);
+    assert!(!host.is_link_encrypted(handle));
+    ctrl.send_event(ev_command_status(opcodes::DISCONNECT, 0x00))
+        .unwrap();
+
+    // 4. Key refresh with non-zero status must clear verified state and immediately send HCI_Disconnect(0x05).
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    assert!(host.is_link_encrypted(handle));
+    let mut kr_err = vec![0x05]; // Authentication Failure
+    kr_err.extend_from_slice(&handle.to_le_bytes());
+    ctrl.send_event(HciEvent::new(
+        events::ENCRYPTION_KEY_REFRESH_COMPLETE,
+        kr_err,
+    ))
+    .unwrap();
+    let disc_err = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::DISCONNECT {
+                    return c;
+                }
+            }
+        }
+    })
+    .await
+    .expect("non-zero EncryptionKeyRefreshComplete must trigger HCI_Disconnect");
+    assert_eq!(
+        u16::from_le_bytes([disc_err.params[0], disc_err.params[1]]),
+        handle
+    );
+    assert_eq!(disc_err.params[2], 0x05);
+    assert!(!host.is_link_encrypted(handle));
+    ctrl.send_event(ev_command_status(opcodes::DISCONNECT, 0x00))
+        .unwrap();
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn hci_per_handle_enc_generations_isolate_unrelated_disconnect_and_catch_same_handle_drop() {
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let h1: u16 = 0x0041;
+    let h2: u16 = 0x0042;
+    let peer1: BdAddr = "11:11:11:11:11:01".parse().unwrap();
+    let peer2: BdAddr = "22:22:22:22:22:02".parse().unwrap();
+
+    // Establish both ACL handles.
+    for (h, addr) in [(h1, peer1), (h2, peer2)] {
+        let mut cc = vec![0x00];
+        cc.extend_from_slice(&h.to_le_bytes());
+        cc.extend_from_slice(&addr.to_le_bytes());
+        cc.push(0x01); // ACL
+        cc.push(0x00);
+        ctrl.send_event(HciEvent::new(events::CONNECTION_COMPLETE, cc))
+            .unwrap();
+    }
+    encrypt_mock_handle(&host, &mut ctrl, h1).await;
+    encrypt_mock_handle(&host, &mut ctrl, h2).await;
+
+    // 1. Disconnecting unrelated handle h2 while verify_encryption_strength(h1) is in flight
+    //    must NOT invalidate h1's verification!
+    let verify_h1 = host.verify_encryption_strength(h1);
+    let ctrl_h1 = async {
+        let cmd = loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    break c;
+                }
+            }
+        };
+        // Disconnect unrelated handle h2 mid-verification.
+        let mut dc = vec![0x00];
+        dc.extend_from_slice(&h2.to_le_bytes());
+        dc.push(0x13);
+        ctrl.send_event(HciEvent::new(events::DISCONNECTION_COMPLETE, dc))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut ret = vec![0x00];
+        ret.extend_from_slice(&h1.to_le_bytes());
+        ret.push(16);
+        ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+            .unwrap();
+    };
+    let (res1, ()) = tokio::join!(verify_h1, ctrl_h1);
+    assert_eq!(
+        res1.expect("unrelated handle disconnect must not fail h1 verification"),
+        16
+    );
+    assert!(host.is_link_encrypted(h1));
+    assert!(!host.is_link_encrypted(h2));
+
+    // 2. Dropping encryption on the SAME handle h1 while verify_encryption_strength(h1) is in flight
+    //    must fail with InvalidState and must NOT re-mark h1 as verified-encrypted.
+    let verify_h1_drop = host.verify_encryption_strength(h1);
+    let ctrl_drop = async {
+        let cmd = loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    break c;
+                }
+            }
+        };
+        // Encryption drops on h1 before READ_ENCRYPTION_KEY_SIZE finishes.
+        let mut enc_off = vec![0x00];
+        enc_off.extend_from_slice(&h1.to_le_bytes());
+        enc_off.push(0x00);
+        ctrl.send_event(HciEvent::new(events::ENCRYPTION_CHANGE, enc_off))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Reply to READ_ENCRYPTION_KEY_SIZE with 16 bytes — must be rejected due to generation change!
+        let mut ret = vec![0x00];
+        ret.extend_from_slice(&h1.to_le_bytes());
+        ret.push(16);
+        ctrl.send_event(ev_command_complete(cmd.opcode, &ret))
+            .unwrap();
+
+        // Drain the DISCONNECT triggered by mid-session EncryptionChange(enabled=0).
+        if let Ok(Some(MockHostTx::Command(disc))) =
+            tokio::time::timeout(Duration::from_secs(1), ctrl.recv()).await
+        {
+            if disc.opcode == opcodes::DISCONNECT {
+                ctrl.send_event(ev_command_status(opcodes::DISCONNECT, 0x00))
+                    .unwrap();
+            }
+        }
+    };
+    let (res2, ()) = tokio::join!(verify_h1_drop, ctrl_drop);
+    assert!(
+        matches!(res2, Err(BtError::InvalidState(_))),
+        "encryption drop on same handle during verification must return InvalidState, got {res2:?}"
+    );
+    // 3. Returned handle mismatch in READ_ENCRYPTION_KEY_SIZE must fail closed and disconnect.
+    encrypt_mock_handle(&host, &mut ctrl, h1).await;
+    let verify_mismatch = host.verify_encryption_strength(h1);
+    let ctrl_mismatch = async {
+        let cmd = loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::READ_ENCRYPTION_KEY_SIZE {
+                    break c;
+                }
+            }
+        };
+        let mut wrong_ret = vec![0x00];
+        wrong_ret.extend_from_slice(&h2.to_le_bytes()); // mismatched handle!
+        wrong_ret.push(16);
+        ctrl.send_event(ev_command_complete(cmd.opcode, &wrong_ret))
+            .unwrap();
+        let disc = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                    if c.opcode == opcodes::DISCONNECT {
+                        return c;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("handle mismatch in READ_ENCRYPTION_KEY_SIZE must disconnect handle");
+        assert_eq!(u16::from_le_bytes([disc.params[0], disc.params[1]]), h1);
+        assert_eq!(disc.params[2], 0x05);
+        ctrl.send_event(ev_command_status(opcodes::DISCONNECT, 0x00))
+            .unwrap();
+    };
+    let (res3, ()) = tokio::join!(verify_mismatch, ctrl_mismatch);
+    assert!(matches!(res3, Err(BtError::Protocol(_))));
+    assert!(!host.is_link_encrypted(h1));
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn hci_debug_combination_key_and_unauthorized_link_key_disconnect_active_acl() {
+    let ks_path = temp_keys_path("debug_key_disconnect");
+    let ks = KeyStore::open(&ks_path).unwrap();
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, Some(ks.clone()), Duration::from_secs(2));
+    let peer: BdAddr = "AA:BB:CC:DD:EE:03".parse().unwrap();
+    let handle: u16 = 0x0060;
+
+    // Connect peer ACL and mark encrypted.
+    let mut cc = vec![0x00];
+    cc.extend_from_slice(&handle.to_le_bytes());
+    cc.extend_from_slice(&peer.to_le_bytes());
+    cc.push(0x01); // ACL
+    cc.push(0x00);
+    ctrl.send_event(HciEvent::new(events::CONNECTION_COMPLETE, cc))
+        .unwrap();
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    assert!(host.is_link_encrypted(handle));
+
+    // Authorize SSP for peer, then emit Debug Combination Key (0x03).
+    host.set_ssp_pairing_target(Some(peer));
+    let mut lkn_debug = peer.to_le_bytes().to_vec();
+    lkn_debug.extend_from_slice(&[0x33u8; 16]);
+    lkn_debug.push(gamepods_bt::hci::LINK_KEY_TYPE_DEBUG_COMBINATION);
+    ctrl.send_event(HciEvent::new(events::LINK_KEY_NOTIFICATION, lkn_debug))
+        .unwrap();
+
+    let disc = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::DISCONNECT {
+                    return c;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SSP Debug Combination Key (0x03) must disconnect active ACL");
+    assert_eq!(u16::from_le_bytes([disc.params[0], disc.params[1]]), handle);
+    assert_eq!(disc.params[2], 0x05);
+    assert!(!host.is_link_encrypted(handle));
+    assert!(ks.get(BdAddr::ZERO, peer).is_none());
+    ctrl.send_event(ev_command_status(opcodes::DISCONNECT, 0x00))
+        .unwrap();
+
+    // Also verify unauthorized LinkKeyNotification (key_type = 0x04) disconnects active ACL.
+    host.set_ssp_pairing_target(None);
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    assert!(host.is_link_encrypted(handle));
+
+    let mut lkn_unauth = peer.to_le_bytes().to_vec();
+    lkn_unauth.extend_from_slice(&[0x44u8; 16]);
+    lkn_unauth.push(0x04);
+    ctrl.send_event(HciEvent::new(events::LINK_KEY_NOTIFICATION, lkn_unauth))
+        .unwrap();
+
+    let disc2 = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(MockHostTx::Command(c)) = ctrl.recv().await {
+                if c.opcode == opcodes::DISCONNECT {
+                    return c;
+                }
+            }
+        }
+    })
+    .await
+    .expect("unauthorized LinkKeyNotification must disconnect active ACL");
+    assert_eq!(
+        u16::from_le_bytes([disc2.params[0], disc2.params[1]]),
+        handle
+    );
+    assert_eq!(disc2.params[2], 0x05);
+    assert!(!host.is_link_encrypted(handle));
+    assert!(ks.get(BdAddr::ZERO, peer).is_none());
+    ctrl.send_event(ev_command_status(opcodes::DISCONNECT, 0x00))
+        .unwrap();
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(ks_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn avdtp_one_byte_general_reject_roundtrip_and_get_all_capabilities_fallback() {
+    // 1. Unit round-trip for 1-byte AVDTP GeneralReject PDU.
+    let gen_rej = AvdtpSignal::new(0x0A, MessageType::GeneralReject, 0, vec![]);
+    let wire = gen_rej.to_bytes();
+    assert_eq!(wire, vec![(0x0A << 4) | 0x01]);
+    let decoded = AvdtpSignal::from_bytes(&wire).expect("1-byte GeneralReject must decode");
+    assert_eq!(decoded, gen_rej);
+    assert!(AvdtpSignal::from_bytes(&[]).is_err());
+    assert!(
+        AvdtpSignal::from_bytes(&[(0x0A << 4)]).is_err(),
+        "1-byte non-GeneralReject must still be rejected"
+    );
+
+    // 2. End-to-end get_all_capabilities fallback when sink returns 1-byte GeneralReject.
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let l2cap = L2capManager::start(host.clone()).await.unwrap();
+    let handle = 0x0065u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+
+    let peer_task = tokio::spawn(async move {
+        let peer_cid = 0x0095u16;
+        let mut host_cid = 0u16;
+        let mut saw_get_all = false;
+        let mut saw_get_caps = false;
+
+        while let Some(msg) = ctrl.recv().await {
+            let MockHostTx::Acl(acl) = msg else { continue };
+            let (cid, body) = unwrap_l2cap_acl(&acl);
+            if cid == CID_SIGNALING {
+                for sig in SignalingCommand::decode_all(&body).unwrap() {
+                    match sig.code {
+                        sig_codes::CONNECTION_REQUEST => {
+                            host_cid = u16::from_le_bytes([sig.data[2], sig.data[3]]);
+                            let mut rsp = Vec::new();
+                            rsp.extend_from_slice(&peer_cid.to_le_bytes());
+                            rsp.extend_from_slice(&host_cid.to_le_bytes());
+                            rsp.extend_from_slice(&conn_result::SUCCESS.to_le_bytes());
+                            rsp.extend_from_slice(&0u16.to_le_bytes());
+                            ctrl.send_acl(wrap_l2cap_acl(
+                                handle,
+                                CID_SIGNALING,
+                                &SignalingCommand::new(
+                                    sig_codes::CONNECTION_RESPONSE,
+                                    sig.identifier,
+                                    rsp,
+                                )
+                                .to_bytes(),
+                            ))
+                            .unwrap();
+
+                            let mut cfg = host_cid.to_le_bytes().to_vec();
+                            cfg.extend_from_slice(&0u16.to_le_bytes());
+                            ctrl.send_acl(wrap_l2cap_acl(
+                                handle,
+                                CID_SIGNALING,
+                                &SignalingCommand::new(sig_codes::CONFIGURATION_REQUEST, 1, cfg)
+                                    .to_bytes(),
+                            ))
+                            .unwrap();
+                        }
+                        sig_codes::CONFIGURATION_REQUEST => {
+                            let mut rsp = host_cid.to_le_bytes().to_vec();
+                            rsp.extend_from_slice(&0u16.to_le_bytes());
+                            rsp.extend_from_slice(&cfg_result::SUCCESS.to_le_bytes());
+                            ctrl.send_acl(wrap_l2cap_acl(
+                                handle,
+                                CID_SIGNALING,
+                                &SignalingCommand::new(
+                                    sig_codes::CONFIGURATION_RESPONSE,
+                                    sig.identifier,
+                                    rsp,
+                                )
+                                .to_bytes(),
+                            ))
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            } else if cid == peer_cid {
+                let sig = AvdtpSignal::from_bytes(&body).unwrap();
+                match sig.signal_id {
+                    avdtp::signals::GET_ALL_CAPABILITIES => {
+                        saw_get_all = true;
+                        // Reply with AVDTP 1.2 1-byte GeneralReject PDU!
+                        let one_byte = vec![((sig.tx_label & 0x0F) << 4) | 0x01];
+                        ctrl.send_acl(wrap_l2cap_acl(handle, host_cid, &one_byte))
+                            .unwrap();
+                    }
+                    avdtp::signals::GET_CAPABILITIES => {
+                        saw_get_caps = true;
+                        let caps = ServiceCapability::encode_list(&[
+                            ServiceCapability::media_transport(),
+                            ServiceCapability::sbc_codec(2, 53),
+                        ]);
+                        let rsp = AvdtpSignal::new(
+                            sig.tx_label,
+                            MessageType::ResponseAccept,
+                            avdtp::signals::GET_CAPABILITIES,
+                            caps,
+                        );
+                        ctrl.send_acl(wrap_l2cap_acl(handle, host_cid, &rsp.to_bytes()))
+                            .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (saw_get_all, saw_get_caps)
+    });
+
+    let avdtp = AvdtpSession::connect(&l2cap, handle, None).await.unwrap();
+    let caps = avdtp.get_all_capabilities(1).await.unwrap();
+    assert_eq!(caps.codec, Some(AudioCodec::Sbc));
+    let (saw_get_all, saw_get_caps) = peer_task.await.unwrap();
+    assert!(saw_get_all);
+    assert!(saw_get_caps);
+
+    avdtp.shutdown().await;
+    l2cap.shutdown().await;
+    host.shutdown().await;
+}
+
+/// Transport wrapper that can deterministically pause `send_acl` on a oneshot gate so tests can
+/// overflow `HciHost`'s broadcast event channel while `spawn_l2cap_rx_loop` is blocked.
+struct GatedAclTransport {
+    inner: Arc<MemoryTransport>,
+    gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    entered: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl HciTransport for GatedAclTransport {
+    fn info(&self) -> gamepods_bt::TransportInfo {
+        self.inner.info()
+    }
+
+    fn send_command(&self, cmd: HciCommand) -> BoxFuture<'_, gamepods_bt::BtResult<()>> {
+        self.inner.send_command(cmd)
+    }
+
+    fn send_acl(&self, pkt: HciAclPacket) -> BoxFuture<'_, gamepods_bt::BtResult<()>> {
+        let inner = self.inner.clone();
+        let gate = self.gate.clone();
+        let entered = self.entered.clone();
+        Box::pin(async move {
+            let maybe_rx = gate.lock().await.take();
+            if let Some(rx) = maybe_rx {
+                if let Some(tx) = entered.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                let _ = rx.await;
+            }
+            inner.send_acl(pkt).await
+        })
+    }
+
+    fn recv(&self) -> BoxFuture<'_, gamepods_bt::BtResult<HciRxPacket>> {
+        self.inner.recv()
+    }
+}
+
+#[tokio::test]
+async fn l2cap_connection_complete_and_lagged_epoch_reconciliation_evict_stale_channels() {
+    let (mem, mut ctrl) = MemoryTransport::pair();
+    let gate = Arc::new(tokio::sync::Mutex::new(None));
+    let entered = Arc::new(tokio::sync::Mutex::new(None));
+    let transport: Arc<dyn HciTransport> = Arc::new(GatedAclTransport {
+        inner: mem,
+        gate: gate.clone(),
+        entered: entered.clone(),
+    });
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let l2cap = L2capManager::start(host.clone()).await.unwrap();
+    let handle: u16 = 0x0071;
+    let peer: BdAddr = "AA:BB:CC:DD:EE:71".parse().unwrap();
+
+    // Helper to open an inbound SDP channel on `handle`.
+    let mut sdp_rx = l2cap.register_server(psm::SDP, DEFAULT_L2CAP_MTU).await;
+
+    let open_sdp_channel = |ctrl: &mut MockControllerEndpoint, peer_cid: u16| {
+        let mut req = Vec::new();
+        req.extend_from_slice(&psm::SDP.to_le_bytes());
+        req.extend_from_slice(&peer_cid.to_le_bytes());
+        ctrl.send_acl(wrap_l2cap_acl(
+            handle,
+            CID_SIGNALING,
+            &SignalingCommand::new(sig_codes::CONNECTION_REQUEST, 1, req).to_bytes(),
+        ))
+        .unwrap();
+    };
+
+    // --- Part A: Direct ConnectionComplete reusing the handle evicts stale channels ---
+    let mut cc1 = vec![0x00];
+    cc1.extend_from_slice(&handle.to_le_bytes());
+    cc1.extend_from_slice(&peer.to_le_bytes());
+    cc1.push(0x01);
+    cc1.push(0x00);
+    ctrl.send_event(HciEvent::new(events::CONNECTION_COMPLETE, cc1.clone()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while host.handle_connection_epoch(handle).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let epoch1 = host.handle_connection_epoch(handle).unwrap();
+
+    open_sdp_channel(&mut ctrl, 0x0082);
+    let ch1 = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut hcid = 0u16;
+        let accept_fut = sdp_rx.recv();
+        tokio::pin!(accept_fut);
+        loop {
+            tokio::select! {
+                ch = &mut accept_fut => return ch.unwrap(),
+                msg = ctrl.recv() => {
+                    if let Some(MockHostTx::Acl(acl)) = msg {
+                        let (cid, body) = unwrap_l2cap_acl(&acl);
+                        if cid == CID_SIGNALING {
+                            for sig in SignalingCommand::decode_all(&body).unwrap() {
+                                match sig.code {
+                                    sig_codes::CONNECTION_RESPONSE => {
+                                        hcid = u16::from_le_bytes([sig.data[0], sig.data[1]]);
+                                    }
+                                    sig_codes::CONFIGURATION_REQUEST => {
+                                        let mut rsp = hcid.to_le_bytes().to_vec();
+                                        rsp.extend_from_slice(&0u16.to_le_bytes());
+                                        rsp.extend_from_slice(&cfg_result::SUCCESS.to_le_bytes());
+                                        ctrl.send_acl(wrap_l2cap_acl(
+                                            handle,
+                                            CID_SIGNALING,
+                                            &SignalingCommand::new(
+                                                sig_codes::CONFIGURATION_RESPONSE,
+                                                sig.identifier,
+                                                rsp,
+                                            )
+                                            .to_bytes(),
+                                        ))
+                                        .unwrap();
+                                        let mut cfg = hcid.to_le_bytes().to_vec();
+                                        cfg.extend_from_slice(&0u16.to_le_bytes());
+                                        ctrl.send_acl(wrap_l2cap_acl(
+                                            handle,
+                                            CID_SIGNALING,
+                                            &SignalingCommand::new(sig_codes::CONFIGURATION_REQUEST, 3, cfg).to_bytes(),
+                                        ))
+                                        .unwrap();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Emit fresh ConnectionComplete reusing `handle` without DisconnectionComplete.
+    ctrl.send_event(HciEvent::new(events::CONNECTION_COMPLETE, cc1.clone()))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), ch1.recv())
+            .await
+            .expect("ch1.recv should close promptly on ConnectionComplete handle reuse")
+            .is_none(),
+        "stale channel must be evicted on ConnectionComplete"
+    );
+    let epoch2 = host.handle_connection_epoch(handle).unwrap();
+    assert!(epoch2 > epoch1);
+
+    // --- Part B: Lagged HCI event loop reconciling disconnect + handle reuse via epoch ---
+    open_sdp_channel(&mut ctrl, 0x0083);
+    let ch2 = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut hcid = 0u16;
+        let accept_fut = sdp_rx.recv();
+        tokio::pin!(accept_fut);
+        loop {
+            tokio::select! {
+                ch = &mut accept_fut => return ch.unwrap(),
+                msg = ctrl.recv() => {
+                    if let Some(MockHostTx::Acl(acl)) = msg {
+                        let (cid, body) = unwrap_l2cap_acl(&acl);
+                        if cid == CID_SIGNALING {
+                            for sig in SignalingCommand::decode_all(&body).unwrap() {
+                                match sig.code {
+                                    sig_codes::CONNECTION_RESPONSE => {
+                                        hcid = u16::from_le_bytes([sig.data[0], sig.data[1]]);
+                                    }
+                                    sig_codes::CONFIGURATION_REQUEST => {
+                                        let mut rsp = hcid.to_le_bytes().to_vec();
+                                        rsp.extend_from_slice(&0u16.to_le_bytes());
+                                        rsp.extend_from_slice(&cfg_result::SUCCESS.to_le_bytes());
+                                        ctrl.send_acl(wrap_l2cap_acl(
+                                            handle,
+                                            CID_SIGNALING,
+                                            &SignalingCommand::new(
+                                                sig_codes::CONFIGURATION_RESPONSE,
+                                                sig.identifier,
+                                                rsp,
+                                            )
+                                            .to_bytes(),
+                                        ))
+                                        .unwrap();
+                                        let mut cfg = hcid.to_le_bytes().to_vec();
+                                        cfg.extend_from_slice(&0u16.to_le_bytes());
+                                        ctrl.send_acl(wrap_l2cap_acl(
+                                            handle,
+                                            CID_SIGNALING,
+                                            &SignalingCommand::new(sig_codes::CONFIGURATION_REQUEST, 4, cfg).to_bytes(),
+                                        ))
+                                        .unwrap();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Arm the send_acl gate and send an ECHO_REQUEST so spawn_l2cap_rx_loop blocks inside send_acl.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    *gate.lock().await = Some(release_rx);
+    *entered.lock().await = Some(entered_tx);
+
+    ctrl.send_acl(wrap_l2cap_acl(
+        handle,
+        CID_SIGNALING,
+        &SignalingCommand::new(sig_codes::ECHO_REQUEST, 0x77, vec![0xAA]).to_bytes(),
+    ))
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), entered_rx)
+        .await
+        .expect("spawn_l2cap_rx_loop should block on ECHO_RESPONSE send_acl")
+        .unwrap();
+
+    // While L2CAP RX loop is blocked, disconnect + reuse `handle` and overflow the 256-slot broadcast buffer!
+    let mut dc = vec![0x00];
+    dc.extend_from_slice(&handle.to_le_bytes());
+    dc.push(0x13);
+    ctrl.send_event(HciEvent::new(events::DISCONNECTION_COMPLETE, dc))
+        .unwrap();
+    ctrl.send_event(HciEvent::new(events::CONNECTION_COMPLETE, cc1))
+        .unwrap();
+    for _ in 0..300 {
+        ctrl.send_event(HciEvent::new(events::HARDWARE_ERROR, vec![0x01]))
+            .unwrap();
+    }
+
+    // Wait until HciHost has processed the new ConnectionComplete (epoch3 > epoch2).
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while host.handle_connection_epoch(handle).unwrap_or(0) <= epoch2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Release the gate — spawn_l2cap_rx_loop observes RecvError::Lagged and reconciles epochs!
+    let _ = release_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), ch2.recv())
+            .await
+            .expect("lagged epoch reconciliation must evict stale channel on reused handle")
+            .is_none(),
+        "ch2 must be closed after handle disconnect + reuse during HCI event lag"
+    );
+
+    l2cap.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn avrcp_ipid_response_fails_waiter_and_unmatched_register_notification_ignored() {
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::with_timeout(transport, None, Duration::from_secs(2));
+    let l2cap = L2capManager::start(host.clone()).await.unwrap();
+    let handle = 0x0075u16;
+    encrypt_mock_handle(&host, &mut ctrl, handle).await;
+    let peer_cid = 0x00D0u16;
+
+    let peer_task = tokio::spawn(async move {
+        let mut host_cid = 0u16;
+        let mut cmd_count = 0usize;
+        while let Some(msg) = ctrl.recv().await {
+            let MockHostTx::Acl(acl) = msg else { continue };
+            let (cid, body) = unwrap_l2cap_acl(&acl);
+            if cid == CID_SIGNALING {
+                for sig in SignalingCommand::decode_all(&body).unwrap() {
+                    match sig.code {
+                        sig_codes::CONNECTION_REQUEST => {
+                            host_cid = u16::from_le_bytes([sig.data[2], sig.data[3]]);
+                            let mut rsp = Vec::new();
+                            rsp.extend_from_slice(&peer_cid.to_le_bytes());
+                            rsp.extend_from_slice(&host_cid.to_le_bytes());
+                            rsp.extend_from_slice(&conn_result::SUCCESS.to_le_bytes());
+                            rsp.extend_from_slice(&0u16.to_le_bytes());
+                            ctrl.send_acl(wrap_l2cap_acl(
+                                handle,
+                                CID_SIGNALING,
+                                &SignalingCommand::new(
+                                    sig_codes::CONNECTION_RESPONSE,
+                                    sig.identifier,
+                                    rsp,
+                                )
+                                .to_bytes(),
+                            ))
+                            .unwrap();
+                            let mut cfg = host_cid.to_le_bytes().to_vec();
+                            cfg.extend_from_slice(&0u16.to_le_bytes());
+                            ctrl.send_acl(wrap_l2cap_acl(
+                                handle,
+                                CID_SIGNALING,
+                                &SignalingCommand::new(sig_codes::CONFIGURATION_REQUEST, 1, cfg)
+                                    .to_bytes(),
+                            ))
+                            .unwrap();
+                        }
+                        sig_codes::CONFIGURATION_REQUEST => {
+                            let mut rsp = host_cid.to_le_bytes().to_vec();
+                            rsp.extend_from_slice(&0u16.to_le_bytes());
+                            rsp.extend_from_slice(&cfg_result::SUCCESS.to_le_bytes());
+                            ctrl.send_acl(wrap_l2cap_acl(
+                                handle,
+                                CID_SIGNALING,
+                                &SignalingCommand::new(
+                                    sig_codes::CONFIGURATION_RESPONSE,
+                                    sig.identifier,
+                                    rsp,
+                                )
+                                .to_bytes(),
+                            ))
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            } else if cid == peer_cid {
+                let f = AvctpFrame::from_bytes(&body).unwrap();
+                cmd_count += 1;
+                if cmd_count == 1 {
+                    // Reply with AVCTP IPID=1 (empty payload) — must fail pending waiter immediately!
+                    let ipid_rsp = AvctpFrame {
+                        tx_label: f.tx_label,
+                        is_response: true,
+                        ipid: true,
+                        pid: PID_AVRCP,
+                        avc_payload: vec![],
+                    };
+                    ctrl.send_acl(wrap_l2cap_acl(handle, host_cid, &ipid_rsp.to_bytes()))
+                        .unwrap();
+
+                    // Also send an unsolicited REGISTER_NOTIFICATION(CHANGED) with an unmatched tx_label
+                    // — must NOT emit AvrcpEvent::VolumeChanged!
+                    let spoof = AvctpFrame {
+                        tx_label: (f.tx_label + 5) & 0x0F,
+                        is_response: true,
+                        ipid: false,
+                        pid: PID_AVRCP,
+                        avc_payload: avrcp::encode_vendor_dependent(
+                            avrcp::ctype::CHANGED,
+                            avrcp::pdu::REGISTER_NOTIFICATION,
+                            &[avrcp::event_id::VOLUME_CHANGED, 0x7F],
+                        ),
+                    };
+                    ctrl.send_acl(wrap_l2cap_acl(handle, host_cid, &spoof.to_bytes()))
+                        .unwrap();
+                    break;
+                }
+            }
+        }
+    });
+
+    let avrcp = AvrcpSession::connect(&l2cap, handle, 0x30).await.unwrap();
+    let mut ev_rx = avrcp.take_event_receiver().await.unwrap();
+
+    // IPID response must fail immediately with ChannelClosed (not wait for 5s timeout).
+    let res = tokio::time::timeout(Duration::from_secs(1), avrcp.register_volume_changed())
+        .await
+        .expect("IPID response must wake waiter immediately without waiting for AVRCP_TIMEOUT");
+    assert!(matches!(res, Err(BtError::ChannelClosed(_))));
+
+    peer_task.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "unmatched REGISTER_NOTIFICATION response must not emit VolumeChanged"
+    );
+
+    avrcp.shutdown().await;
+    l2cap.shutdown().await;
+    host.shutdown().await;
 }

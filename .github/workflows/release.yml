@@ -103,7 +103,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-dev}"
+          RAW_TAG="${GITHUB_REF_NAME:-dev}"
+          TAG="$(printf '%s' "${RAW_TAG}" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          TAG="${TAG:-dev}"
           STAGE="gamepods-core-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
@@ -116,7 +118,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $RawTag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $Tag = $RawTag -replace '[^A-Za-z0-9._-]', '-'
+          if ([string]::IsNullOrEmpty($Tag)) { $Tag = "dev" }
           $Stage = "gamepods-core-$Tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist\$Stage" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$Stage\"
@@ -156,8 +160,10 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GH_REPO}" \
             --title "gamepods-core ${GITHUB_REF_NAME}" \
             --generate-notes \
             dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt

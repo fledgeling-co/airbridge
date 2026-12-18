@@ -952,12 +952,19 @@ pub trait InputDispatcher: Send + Sync {
 
     /// Dispatches a modifier+key chord transparently (`modifiers down -> key tap -> modifiers up`).
     fn tap_chord(&self, chord: &KeyChord) -> Result<(), PlatformError> {
+        let mut pressed = Vec::with_capacity(chord.modifiers.len());
         for &m in &chord.modifiers {
-            self.key_down(m)?;
+            if let Err(err) = self.key_down(m) {
+                for p in pressed.into_iter().rev() {
+                    let _ = self.key_up(p);
+                }
+                return Err(err);
+            }
+            pressed.push(m);
         }
         let res = self.tap_key(chord.key);
-        for &m in chord.modifiers.iter().rev() {
-            let _ = self.key_up(m);
+        for p in pressed.into_iter().rev() {
+            let _ = self.key_up(p);
         }
         res
     }
@@ -1403,5 +1410,72 @@ mod tests {
         // Strips Ricochet-style zero-width format characters injected into window titles.
         let obf = "\u{200B}C\u{200B}a\u{200B}l\u{200B}l\u{200B} \u{200B}o\u{200B}f\u{200B} \u{200B}D\u{200B}u\u{200B}t\u{200B}y\u{00AE}\u{200B}\u{200C}\u{FEFF}";
         assert_eq!(sanitize_window_title(obf), "Call of Duty\u{00AE}");
+    }
+
+    #[test]
+    fn tap_chord_releases_pressed_modifiers_in_reverse_order_on_partial_failure() {
+        struct FailingDispatcher {
+            fail_down_on: Option<KeyCode>,
+            events: Mutex<Vec<(&'static str, KeyCode)>>,
+        }
+
+        impl InputDispatcher for FailingDispatcher {
+            fn key_down(&self, key: KeyCode) -> Result<(), PlatformError> {
+                self.events.lock().unwrap().push(("down", key));
+                if self.fail_down_on == Some(key) {
+                    return Err(PlatformError::Backend("simulated key_down failure".into()));
+                }
+                Ok(())
+            }
+
+            fn key_up(&self, key: KeyCode) -> Result<(), PlatformError> {
+                self.events.lock().unwrap().push(("up", key));
+                Ok(())
+            }
+
+            fn is_right_mouse_down(&self) -> Result<bool, PlatformError> {
+                Ok(false)
+            }
+        }
+
+        // Failure on the third modifier must release the first two in reverse order and skip the main key.
+        let dispatcher = FailingDispatcher {
+            fail_down_on: Some(KeyCode::LeftAlt),
+            events: Mutex::new(Vec::new()),
+        };
+        let chord = KeyChord {
+            modifiers: vec![KeyCode::LeftCtrl, KeyCode::LeftShift, KeyCode::LeftAlt],
+            key: KeyCode::Q,
+        };
+        assert!(dispatcher.tap_chord(&chord).is_err());
+        assert_eq!(
+            *dispatcher.events.lock().unwrap(),
+            vec![
+                ("down", KeyCode::LeftCtrl),
+                ("down", KeyCode::LeftShift),
+                ("down", KeyCode::LeftAlt),
+                ("up", KeyCode::LeftShift),
+                ("up", KeyCode::LeftCtrl),
+            ]
+        );
+
+        // Failure on the main key must still release all pressed modifiers in reverse order.
+        let dispatcher_key_fail = FailingDispatcher {
+            fail_down_on: Some(KeyCode::Q),
+            events: Mutex::new(Vec::new()),
+        };
+        assert!(dispatcher_key_fail.tap_chord(&chord).is_err());
+        assert_eq!(
+            *dispatcher_key_fail.events.lock().unwrap(),
+            vec![
+                ("down", KeyCode::LeftCtrl),
+                ("down", KeyCode::LeftShift),
+                ("down", KeyCode::LeftAlt),
+                ("down", KeyCode::Q),
+                ("up", KeyCode::LeftAlt),
+                ("up", KeyCode::LeftShift),
+                ("up", KeyCode::LeftCtrl),
+            ]
+        );
     }
 }

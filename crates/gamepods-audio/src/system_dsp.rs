@@ -31,6 +31,10 @@ const PREROLL_MS_WIRELESS: usize = 20;
 const RING_MS_USB: usize = 48;
 /// Lower preroll for wired USB-C audio outputs so wired latency stays crisp.
 const PREROLL_MS_USB: usize = 10;
+/// Maximum stereo frames processed per chunk inside real-time `cpal` output callbacks.
+const MAX_CALLBACK_CHUNK_FRAMES: usize = 1024;
+/// Fixed pre-allocated interleaved stereo sample count (`L, R`) per real-time callback chunk.
+const MAX_CALLBACK_CHUNK_SAMPLES: usize = MAX_CALLBACK_CHUNK_FRAMES * CHANNELS;
 
 /// Live DSP control handles shared between the daemon and [`SystemDsp`].
 #[derive(Clone)]
@@ -162,7 +166,7 @@ impl SystemDsp {
                     Arc::new(Mutex::new(Vec::new()));
                 #[cfg(target_os = "macos")]
                 let mut extra_captures = {
-                    let (caps, chans) = spawn_macos_app_taps(
+                    let (caps, chans, _started_pids) = spawn_macos_app_taps(
                         &app_mixer_ctrl,
                         &global_eq_ctrl,
                         capture_device.as_deref(),
@@ -173,6 +177,8 @@ impl SystemDsp {
                     }
                     caps
                 };
+                #[cfg(target_os = "macos")]
+                let mut hotswap_retry: Option<(u64, std::time::Instant)> = None;
 
                 let spatial_ctrl = controls.spatial.clone();
                 let mut eq = ParametricEq::with_control(SAMPLE_RATE, controls.eq);
@@ -189,20 +195,22 @@ impl SystemDsp {
                 let main_slot_cb = Arc::clone(&main_consumer_slot);
                 let app_slot_cb = Arc::clone(&app_channels_slot);
                 let preroll = preroll_ms * SAMPLE_RATE as usize / 1000 * CHANNELS;
-                let mut scratch: Vec<i16> = Vec::with_capacity(4096 * CHANNELS);
-                let mut app_scratch: Vec<i16> = Vec::with_capacity(4096 * CHANNELS);
-                let mut mic_scratch: Vec<i16> = Vec::with_capacity(4096 * CHANNELS);
+                // Fixed pre-allocated scratch buffers (never resized in real-time callbacks).
+                let mut scratch: Box<[i16]> =
+                    vec![0i16; MAX_CALLBACK_CHUNK_SAMPLES].into_boxed_slice();
+                let mut app_scratch: Box<[i16]> =
+                    vec![0i16; MAX_CALLBACK_CHUNK_SAMPLES].into_boxed_slice();
+                let mut mic_scratch: Box<[i16]> =
+                    vec![0i16; MAX_CALLBACK_CHUNK_SAMPLES].into_boxed_slice();
                 let mut overlay_buf = [0i16; FRAME_SAMPLES];
                 let mut overlay_pos = FRAME_SAMPLES;
                 let mut overlay_replaces = false;
 
-                // Processes `frames` stereo samples in-place inside pre-allocated `scratch`
-                // without per-callback heap allocations and invokes `emit(&scratch[..wanted])`.
+                // Processes up to `MAX_CALLBACK_CHUNK_FRAMES` stereo frames in-place inside fixed
+                // pre-allocated `scratch` with zero heap allocations and invokes `emit(&scratch[..wanted])`.
                 let mut render_into = move |frames: usize, emit: &mut dyn FnMut(&[i16])| {
+                    let frames = frames.min(MAX_CALLBACK_CHUNK_FRAMES);
                     let wanted = frames * CHANNELS;
-                    if scratch.len() < wanted {
-                        scratch.resize(wanted, 0);
-                    }
                     let buf = &mut scratch[..wanted];
                     let mut got_main = false;
                     if let Ok(mut main_guard) = main_slot_cb.try_lock() {
@@ -238,9 +246,6 @@ impl SystemDsp {
 
                     if let Ok(mut app_guard) = app_slot_cb.try_lock() {
                         if !app_guard.is_empty() {
-                            if app_scratch.len() < wanted {
-                                app_scratch.resize(wanted, 0);
-                            }
                             let abuf = &mut app_scratch[..wanted];
                             for ch in app_guard.iter_mut() {
                                 if !ch.primed {
@@ -273,9 +278,6 @@ impl SystemDsp {
 
                     spatial.process_i16_in_place(buf);
 
-                    if mic_scratch.len() < wanted {
-                        mic_scratch.resize(wanted, 0);
-                    }
                     let mic_slice = mic_slot.try_lock().ok().and_then(|mut guard| {
                         let mic = guard.as_mut()?;
                         let read = mic.pop_up_to(&mut mic_scratch[..wanted]);
@@ -380,15 +382,13 @@ impl SystemDsp {
                     SampleFormat::F32 => device.build_output_stream(
                         config,
                         move |out: &mut [f32], _| {
-                            render_into(out.len() / out_channels, &mut |pcm| {
-                                write_frames(
-                                    out,
-                                    pcm,
-                                    out_channels,
-                                    |s| f32::from(s) / 32_768.0,
-                                    0.0,
-                                );
-                            });
+                            render_chunked_output(
+                                out,
+                                out_channels,
+                                &mut render_into,
+                                |s| f32::from(s) / 32_768.0,
+                                0.0,
+                            );
                         },
                         on_error,
                         None,
@@ -396,9 +396,7 @@ impl SystemDsp {
                     SampleFormat::I16 => device.build_output_stream(
                         config,
                         move |out: &mut [i16], _| {
-                            render_into(out.len() / out_channels, &mut |pcm| {
-                                write_frames(out, pcm, out_channels, |s| s, 0);
-                            });
+                            render_chunked_output(out, out_channels, &mut render_into, |s| s, 0);
                         },
                         on_error,
                         None,
@@ -434,55 +432,77 @@ impl SystemDsp {
                             #[cfg(target_os = "macos")]
                             {
                                 let cur_ver = app_mixer_ctrl.topology_version();
-                                if cur_ver != applied_mix_version {
-                                    applied_mix_version = cur_ver;
+                                let ready_to_attempt = match hotswap_retry {
+                                    Some((failed_ver, deadline)) if failed_ver == cur_ver => {
+                                        std::time::Instant::now() >= deadline
+                                    }
+                                    _ => true,
+                                };
+                                if cur_ver != applied_mix_version && ready_to_attempt {
                                     // Hot-swap per-app CoreAudio taps + global tap exclusions
-                                    // without tearing down the AirPods output stream.
-                                    if let Ok(mut g) = main_consumer_slot.lock() {
-                                        *g = None;
-                                    }
-                                    if let Ok(mut g) = app_channels_slot.lock() {
-                                        g.clear();
-                                    }
-                                    let _ = capture.stop();
-                                    for mut c in extra_captures.drain(..) {
-                                        let _ = c.stop();
-                                    }
-                                    let mut next_main =
-                                        crate::platform::macos::MacOsAudioCapture::new();
-                                    next_main.set_process_tap_config(
-                                        crate::platform::macos::CoreAudioProcessTapConfig {
-                                            exclude_self_pid: true,
-                                            excluded_pids: app_mixer_ctrl.tapped_pids(),
-                                            included_pids: Vec::new(),
-                                            tap_name: "GamePods System EQ".into(),
-                                            mute_original: true,
+                                    // without tearing down the AirPods output stream or silencing
+                                    // existing captures if replacement startup fails.
+                                    let hotswap = run_topology_hotswap(
+                                        || {
+                                            spawn_macos_app_taps(
+                                                &app_mixer_ctrl,
+                                                &global_eq_ctrl,
+                                                capture_device.as_deref(),
+                                                ring_ms,
+                                            )
+                                        },
+                                        |started_pids| {
+                                            let mut next_main =
+                                                crate::platform::macos::MacOsAudioCapture::new();
+                                            next_main.set_process_tap_config(
+                                                crate::platform::macos::CoreAudioProcessTapConfig {
+                                                    exclude_self_pid: true,
+                                                    excluded_pids: started_pids,
+                                                    included_pids: Vec::new(),
+                                                    tap_name: "GamePods System EQ".into(),
+                                                    mute_original: true,
+                                                },
+                                            );
+                                            let (new_prod, new_cons) =
+                                                AudioRingBuffer::with_duration_ms(ring_ms);
+                                            next_main
+                                                .start_loopback(
+                                                    capture_device.as_deref(),
+                                                    new_prod,
+                                                )
+                                                .map(|_| (next_main, new_cons))
+                                        },
+                                        |mut cap| {
+                                            let _ = cap.stop();
                                         },
                                     );
-                                    let (new_prod, new_cons) =
-                                        AudioRingBuffer::with_duration_ms(ring_ms);
-                                    match next_main
-                                        .start_loopback(capture_device.as_deref(), new_prod)
-                                    {
-                                        Ok(_) => {
-                                            capture = Box::new(next_main);
+                                    match hotswap {
+                                        Ok((next_main, new_cons, next_caps, next_chans)) => {
                                             if let Ok(mut g) = main_consumer_slot.lock() {
                                                 *g = Some((new_cons, false));
                                             }
+                                            if let Ok(mut g) = app_channels_slot.lock() {
+                                                *g = next_chans;
+                                            }
+                                            let _ = capture.stop();
+                                            for mut c in extra_captures.drain(..) {
+                                                let _ = c.stop();
+                                            }
+                                            capture = Box::new(next_main);
+                                            extra_captures = next_caps;
+                                            applied_mix_version = cur_ver;
+                                            hotswap_retry = None;
                                         }
                                         Err(error) => {
-                                            tracing::warn!(%error, "Could not restart global tap after mixer topology update");
+                                            hotswap_retry = Some((
+                                                cur_ver,
+                                                std::time::Instant::now() + Duration::from_secs(1),
+                                            ));
+                                            tracing::warn!(
+                                                %error,
+                                                "Could not start replacement global tap after mixer topology update; keeping previous capture active"
+                                            );
                                         }
-                                    }
-                                    let (caps, chans) = spawn_macos_app_taps(
-                                        &app_mixer_ctrl,
-                                        &global_eq_ctrl,
-                                        capture_device.as_deref(),
-                                        ring_ms,
-                                    );
-                                    extra_captures = caps;
-                                    if let Ok(mut g) = app_channels_slot.lock() {
-                                        *g = chans;
                                     }
                                 }
                             }
@@ -615,15 +635,15 @@ impl ProxyAudioPlayer {
                 let preroll = (SAMPLE_RATE as usize * target_ms / 1000) * CHANNELS;
                 let max_drift = (preroll * 3).max((SAMPLE_RATE as usize * 30 / 1000) * CHANNELS);
                 let mut primed = false;
-                let mut scratch: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 4);
+                // Fixed pre-allocated scratch buffer (never resized in real-time callbacks).
+                let mut scratch: Box<[i16]> =
+                    vec![0i16; MAX_CALLBACK_CHUNK_SAMPLES].into_boxed_slice();
                 let cb_underruns = Arc::clone(&worker_underruns);
                 let cb_buffered = Arc::clone(&worker_buffered);
 
                 let mut render_into = move |frames: usize, emit: &mut dyn FnMut(&[i16])| {
+                    let frames = frames.min(MAX_CALLBACK_CHUNK_FRAMES);
                     let wanted = frames * CHANNELS;
-                    if scratch.len() < wanted {
-                        scratch.resize(wanted, 0);
-                    }
                     let buf = &mut scratch[..wanted];
                     let avail = consumer.available_samples();
                     cb_buffered.store(avail, Ordering::Relaxed);
@@ -662,15 +682,13 @@ impl ProxyAudioPlayer {
                     SampleFormat::F32 => device.build_output_stream(
                         config,
                         move |out: &mut [f32], _| {
-                            render_into(out.len() / out_channels, &mut |pcm| {
-                                write_frames(
-                                    out,
-                                    pcm,
-                                    out_channels,
-                                    |s| f32::from(s) / 32_768.0,
-                                    0.0,
-                                );
-                            });
+                            render_chunked_output(
+                                out,
+                                out_channels,
+                                &mut render_into,
+                                |s| f32::from(s) / 32_768.0,
+                                0.0,
+                            );
                         },
                         on_error,
                         None,
@@ -678,9 +696,7 @@ impl ProxyAudioPlayer {
                     SampleFormat::I16 => device.build_output_stream(
                         config,
                         move |out: &mut [i16], _| {
-                            render_into(out.len() / out_channels, &mut |pcm| {
-                                write_frames(out, pcm, out_channels, |s| s, 0);
-                            });
+                            render_chunked_output(out, out_channels, &mut render_into, |s| s, 0);
                         },
                         on_error,
                         None,
@@ -784,6 +800,24 @@ impl Drop for ProxyAudioPlayer {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn run_topology_hotswap<M, A, C, E>(
+    spawn_apps: impl FnOnce() -> (Vec<A>, Vec<C>, Vec<i32>),
+    start_main: impl FnOnce(Vec<i32>) -> Result<(M, AudioConsumer), E>,
+    mut stop_app: impl FnMut(A),
+) -> Result<(M, AudioConsumer, Vec<A>, Vec<C>), E> {
+    let (next_caps, next_chans, started_pids) = spawn_apps();
+    match start_main(started_pids) {
+        Ok((next_main, new_cons)) => Ok((next_main, new_cons, next_caps, next_chans)),
+        Err(error) => {
+            for cap in next_caps {
+                stop_app(cap);
+            }
+            Err(error)
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn spawn_macos_app_taps(
     mixer: &AppMixerControl,
@@ -793,9 +827,11 @@ fn spawn_macos_app_taps(
 ) -> (
     Vec<crate::platform::macos::MacOsAudioCapture>,
     Vec<LiveAppChannel>,
+    Vec<i32>,
 ) {
     let mut captures = Vec::new();
     let mut channels = Vec::new();
+    let mut started_pids = Vec::new();
     for slot in mixer.active_slots() {
         let included: Vec<i32> = slot
             .pids
@@ -811,7 +847,7 @@ fn spawn_macos_app_taps(
         cap.set_process_tap_config(crate::platform::macos::CoreAudioProcessTapConfig {
             exclude_self_pid: false,
             excluded_pids: Vec::new(),
-            included_pids: included,
+            included_pids: included.clone(),
             tap_name: format!("GamePods Mix: {}", slot.app_id),
             mute_original: true,
         });
@@ -828,13 +864,16 @@ fn spawn_macos_app_taps(
                     eq: ParametricEq::with_control(SAMPLE_RATE, eq_ctrl),
                     primed: false,
                 });
+                started_pids.extend(included);
             }
             Err(error) => {
                 tracing::debug!(app = %slot.app_id, %error, "Per-app CoreAudio tap skipped");
             }
         }
     }
-    (captures, channels)
+    started_pids.sort_unstable();
+    started_pids.dedup();
+    (captures, channels, started_pids)
 }
 
 /// Name of the OS default output device.
@@ -1054,6 +1093,29 @@ fn output_config_48k(
         })
 }
 
+/// Processes an arbitrarily sized interleaved `out` buffer in fixed chunks of at most
+/// [`MAX_CALLBACK_CHUNK_FRAMES`] frames so real-time `cpal` callbacks never allocate or resize
+/// scratch buffers regardless of host callback size or output channel layout.
+fn render_chunked_output<T: Copy>(
+    out: &mut [T],
+    out_channels: usize,
+    render_chunk: &mut impl FnMut(usize, &mut dyn FnMut(&[i16])),
+    convert: impl Fn(i16) -> T + Copy,
+    silence: T,
+) {
+    let out_channels = out_channels.max(1);
+    let out_chunk_len = MAX_CALLBACK_CHUNK_FRAMES * out_channels;
+    for out_chunk in out.chunks_mut(out_chunk_len) {
+        let frames = out_chunk.len() / out_channels;
+        if frames == 0 {
+            break;
+        }
+        render_chunk(frames, &mut |pcm| {
+            write_frames(out_chunk, pcm, out_channels, convert, silence);
+        });
+    }
+}
+
 /// Writes stereo `pcm` into an interleaved buffer of `channels`, duplicating or dropping channels.
 fn write_frames<T: Copy>(
     out: &mut [T],
@@ -1138,5 +1200,92 @@ mod tests {
         let mut left = [10_000i16, 10_000];
         super::apply_stereo_balance(&mut left, -1.0);
         assert_eq!(left, [10_000, 0]);
+    }
+
+    #[test]
+    fn render_chunked_output_handles_oversized_buffers_without_resizing() {
+        use super::{
+            render_chunked_output, CHANNELS, MAX_CALLBACK_CHUNK_FRAMES, MAX_CALLBACK_CHUNK_SAMPLES,
+        };
+
+        for out_channels in [1usize, 2, 6] {
+            let total_frames = MAX_CALLBACK_CHUNK_FRAMES * 2 + 452;
+            let mut out = vec![0i16; total_frames * out_channels];
+            let mut scratch = vec![0i16; MAX_CALLBACK_CHUNK_SAMPLES].into_boxed_slice();
+            let mut frame_cursor = 0usize;
+            let mut chunk_sizes = Vec::new();
+
+            let mut render_chunk = |frames: usize, emit: &mut dyn FnMut(&[i16])| {
+                assert!(
+                    frames <= MAX_CALLBACK_CHUNK_FRAMES,
+                    "chunk exceeded fixed scratch capacity: {frames} > {MAX_CALLBACK_CHUNK_FRAMES}"
+                );
+                chunk_sizes.push(frames);
+                let wanted = frames * CHANNELS;
+                let buf = &mut scratch[..wanted];
+                for (i, pair) in buf.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+                    let idx = (frame_cursor + i) as i16;
+                    pair[0] = idx.wrapping_add(1);
+                    pair[1] = -(idx.wrapping_add(1));
+                }
+                frame_cursor += frames;
+                emit(buf);
+            };
+
+            render_chunked_output(&mut out, out_channels, &mut render_chunk, |s| s, 0);
+
+            assert_eq!(frame_cursor, total_frames);
+            assert_eq!(
+                chunk_sizes,
+                vec![MAX_CALLBACK_CHUNK_FRAMES, MAX_CALLBACK_CHUNK_FRAMES, 452]
+            );
+            for f in 0..total_frames {
+                let expected_l = (f as i16).wrapping_add(1);
+                let expected_r = -expected_l;
+                let base = f * out_channels;
+                assert_eq!(out[base], expected_l);
+                if out_channels >= 2 {
+                    assert_eq!(out[base + 1], expected_r);
+                }
+                for ch in 2..out_channels {
+                    assert_eq!(out[base + ch], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn topology_hotswap_excludes_only_started_app_pids_and_rolls_back_on_main_failure() {
+        use super::{run_topology_hotswap, AudioRingBuffer};
+
+        // Case 1: Only PID 100's per-app tap started cleanly (PID 200 failed -> NOT in started_pids).
+        let mut received_excluded = Vec::new();
+        let mut stopped = Vec::new();
+        let res = run_topology_hotswap(
+            || (vec!["app-100"], vec!["chan-100"], vec![100]),
+            |excluded| {
+                received_excluded = excluded;
+                let (_p, c) = AudioRingBuffer::with_duration_ms(20);
+                Ok::<_, &'static str>(("main-v2", c))
+            },
+            |cap| stopped.push(cap),
+        );
+        let (main_cap, _cons, app_caps, app_chans) = res.expect("hotswap succeeds");
+        assert_eq!(main_cap, "main-v2");
+        assert_eq!(received_excluded, vec![100]);
+        assert_eq!(app_caps, vec!["app-100"]);
+        assert_eq!(app_chans, vec!["chan-100"]);
+        assert!(stopped.is_empty());
+
+        // Case 2: Replacement global tap fails -> newly started per-app taps are torn down cleanly
+        // and caller receives Err so the previous global capture stays live.
+        let mut rolled_back = Vec::new();
+        let err = run_topology_hotswap(
+            || (vec!["app-100", "app-300"], vec![1u8, 2u8], vec![100, 300]),
+            |_excluded| Err::<(&'static str, _), &'static str>("CoreAudio tap creation failed"),
+            |cap| rolled_back.push(cap),
+        );
+        assert!(err.is_err());
+        assert_eq!(rolled_back, vec!["app-100", "app-300"]);
     }
 }

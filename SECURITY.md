@@ -26,6 +26,6 @@ Please include:
 3. **Link-Key Storage (`gamepods-bt/src/keystore.rs`):**
    - Paired Bluetooth link keys are persisted atomically via temporary files with restrictive `0o600` permissions on Unix. Never commit `keys.json` files.
 4. **Optional Codec Loading (`gamepods-audio/src/codecs/eld.rs`, `gamepods-engine`):**
-   - Process DLL search order is hardened on Windows (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`) before any dynamic load.
-   - `GAMEPODS_FDK_AAC_PATH` rejects bare filenames and relative paths; only explicit absolute paths are accepted.
-   - On macOS, automatic sibling/Frameworks FDK-AAC probing is restricted to binaries executing inside a genuine `.app/Contents/MacOS/` bundle.
+   - Process DLL search order is hardened on Windows (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `SetDllDirectoryW("")`) before any dynamic load.
+   - `GAMEPODS_FDK_AAC_PATH` and explicit library paths reject bare filenames, relative paths, and Windows UNC/network paths (`\\server\share`, `\\?\UNC\...`); only local absolute paths are accepted.
+   - Automatic sibling DLL/dylib probing is restricted to trusted installation locations: on Windows, `exe.parent()` is only probed when residing under protected system/program directories (never arbitrary user-writable folders like `Downloads` or `Temp`); on macOS, automatic sibling/`Frameworks` probing is restricted to binaries executing inside a genuine `.app/Contents/MacOS/` bundle.

@@ -888,92 +888,21 @@ impl LinuxDesktopMicManager {
 
 impl DesktopMicManager for LinuxDesktopMicManager {
     fn list_microphones(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
-        // Prefer PulseAudio/PipeWire `pactl list sources` so returned `AudioDeviceInfo.id`
-        // values are directly accepted by `set_default_microphone` (`pactl set-default-source`).
-        if let Ok(out) = Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(["list", "sources"])
-            .output()
-        {
-            if out.status.success() {
-                let default_source = Command::new("pactl")
-                    .env("LC_ALL", "C")
-                    .args(["get-default-source"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut mics = Vec::new();
-                let mut cur_id: Option<String> = None;
-                let mut cur_desc: Option<String> = None;
-                let mut cur_rate: u32 = SAMPLE_RATE;
-                let mut cur_channels: u16 = 1;
-
-                let flush = |mics: &mut Vec<AudioDeviceInfo>,
-                             cur_id: &mut Option<String>,
-                             cur_desc: &mut Option<String>,
-                             cur_rate: &mut u32,
-                             cur_channels: &mut u16| {
-                    if let Some(id) = cur_id.take() {
-                        let name = cur_desc.take().unwrap_or_else(|| id.clone());
-                        if !is_linux_monitor_name(&id)
-                            && !is_linux_monitor_name(&name)
-                            && !super::microphone::is_loopback_microphone_name(&name)
-                        {
-                            mics.push(AudioDeviceInfo {
-                                is_default: default_source.as_deref() == Some(id.as_str()),
-                                is_loopback: false,
-                                id,
-                                name,
-                                sample_rate: *cur_rate,
-                                channels: *cur_channels,
-                            });
-                        }
-                    } else {
-                        *cur_desc = None;
-                    }
-                    *cur_rate = SAMPLE_RATE;
-                    *cur_channels = 1;
-                };
-
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("Source #") {
-                        flush(
-                            &mut mics,
-                            &mut cur_id,
-                            &mut cur_desc,
-                            &mut cur_rate,
-                            &mut cur_channels,
-                        );
-                    } else if let Some(rest) = trimmed.strip_prefix("Name:") {
-                        cur_id = Some(rest.trim().to_string());
-                    } else if let Some(rest) = trimmed.strip_prefix("Description:") {
-                        cur_desc = Some(rest.trim().to_string());
-                    } else if let Some(rest) = trimmed.strip_prefix("Sample Specification:") {
-                        for tok in rest.split_whitespace() {
-                            if let Some(ch) = tok.strip_suffix("ch").and_then(|s| s.parse().ok()) {
-                                cur_channels = ch;
-                            } else if let Some(hz) =
-                                tok.strip_suffix("Hz").and_then(|s| s.parse().ok())
-                            {
-                                cur_rate = hz;
-                            }
-                        }
-                    }
-                }
-                flush(
-                    &mut mics,
-                    &mut cur_id,
-                    &mut cur_desc,
-                    &mut cur_rate,
-                    &mut cur_channels,
-                );
-                return Ok(mics);
-            }
+        // Prefer PulseAudio/PipeWire `pactl list sources` via the shared parser used by
+        // `MicrophoneCapture`, so returned `AudioDeviceInfo.id` / `name` values work consistently
+        // across both `set_default_microphone` and `MicrophoneCapture::validate` / `start`.
+        if let Some(sources) = super::microphone::query_pactl_sources() {
+            return Ok(sources
+                .into_iter()
+                .map(|src| AudioDeviceInfo {
+                    is_default: src.is_default,
+                    is_loopback: false,
+                    id: src.name,
+                    name: src.description,
+                    sample_rate: src.sample_rate,
+                    channels: src.channels,
+                })
+                .collect());
         }
 
         let host = cpal::default_host();
@@ -1020,8 +949,17 @@ impl DesktopMicManager for LinuxDesktopMicManager {
     }
 
     fn set_default_microphone(&self, device_id: &str) -> Result<(), PlatformError> {
+        let target = if let Some(sources) = super::microphone::query_pactl_sources() {
+            match super::microphone::resolve_pactl_source(&sources, device_id) {
+                Ok(src) => src.name.clone(),
+                Err(PlatformError::DeviceNotFound(_)) => device_id.to_string(),
+                Err(err) => return Err(err),
+            }
+        } else {
+            device_id.to_string()
+        };
         let status = Command::new("pactl")
-            .args(["set-default-source", "--", device_id])
+            .args(["set-default-source", "--", &target])
             .status()
             .map_err(|e| PlatformError::Backend(format!("pactl set-default-source: {e}")))?;
         if status.success() {

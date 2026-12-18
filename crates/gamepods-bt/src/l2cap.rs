@@ -366,6 +366,10 @@ impl L2capReassembler {
     pub fn clear_handle(&mut self, handle: u16) {
         self.partials.remove(&handle);
     }
+
+    fn buffered_handles(&self) -> Vec<u16> {
+        self.partials.keys().copied().collect()
+    }
 }
 
 /// Established L2CAP Classic dynamic channel handle.
@@ -446,6 +450,7 @@ impl L2capChannel {
 
 struct ChannelState {
     handle: u16,
+    conn_epoch: Option<u64>,
     psm: u16,
     local_cid: u16,
     remote_cid: u16,
@@ -498,6 +503,7 @@ impl L2capManager {
             BtError::InvalidState("HciHost ACL receiver was already taken".into())
         })?;
         let hci_events = hci.subscribe_events();
+        let tracked_epochs = hci.active_handle_epochs();
 
         let manager = Arc::new(Self {
             hci,
@@ -510,7 +516,8 @@ impl L2capManager {
             rx_task: Mutex::new(None),
         });
 
-        let task = spawn_l2cap_rx_loop(Arc::downgrade(&manager), acl_rx, hci_events);
+        let task =
+            spawn_l2cap_rx_loop(Arc::downgrade(&manager), acl_rx, hci_events, tracked_epochs);
         *manager.rx_task.lock().await = Some(task);
         Ok(manager)
     }
@@ -572,6 +579,7 @@ impl L2capManager {
         let local_cid = self.alloc_cid();
         let sig_id = self.alloc_sig_id();
         let local_mtu = local_mtu.max(48);
+        let conn_epoch = self.hci.handle_connection_epoch(handle);
 
         let (data_tx, data_rx) = mpsc::channel(256);
         let (wait_tx, wait_rx) = oneshot::channel();
@@ -582,6 +590,7 @@ impl L2capManager {
                 (handle, local_cid),
                 ChannelState {
                     handle,
+                    conn_epoch,
                     psm,
                     local_cid,
                     remote_cid: 0,
@@ -924,10 +933,12 @@ impl L2capManager {
                 candidate = self.alloc_cid();
             }
             let (data_tx, data_rx) = mpsc::channel(256);
+            let conn_epoch = self.hci.handle_connection_epoch(handle);
             chs.insert(
                 (handle, candidate),
                 ChannelState {
                     handle,
+                    conn_epoch,
                     psm,
                     local_cid: candidate,
                     remote_cid,
@@ -1308,23 +1319,40 @@ impl L2capManager {
     }
 
     async fn cleanup_disconnected_handle(&self, handle: u16) {
-        let removed_channels: Vec<ChannelState> = {
+        self.cleanup_handle_for_epoch(handle, None).await;
+    }
+
+    async fn cleanup_handle_for_epoch(&self, handle: u16, keep_epoch: Option<u64>) {
+        let (removed_channels, remaining_for_handle) = {
             let mut chs = self.channels.lock().await;
-            let keys: Vec<(u16, u16)> = chs.keys().copied().filter(|&(h, _)| h == handle).collect();
+            let keys: Vec<(u16, u16)> = chs
+                .iter()
+                .filter(|&(&(h, _), ch)| {
+                    h == handle && (keep_epoch.is_none() || ch.conn_epoch != keep_epoch)
+                })
+                .map(|(&k, _)| k)
+                .collect();
             let mut removed = Vec::with_capacity(keys.len());
             for key in keys {
                 if let Some(state) = chs.remove(&key) {
                     removed.push(state);
                 }
             }
-            removed
+            let remaining: std::collections::HashSet<u16> = chs
+                .keys()
+                .filter(|&&(h, _)| h == handle)
+                .map(|&(_, cid)| cid)
+                .collect();
+            (removed, remaining)
         };
 
         self.pending_conn_reqs
             .lock()
             .await
-            .retain(|&(h, _), _| h != handle);
-        self.acl_tx_locks.lock().await.remove(&handle);
+            .retain(|&(h, _), cid| h != handle || remaining_for_handle.contains(cid));
+        if remaining_for_handle.is_empty() {
+            self.acl_tx_locks.lock().await.remove(&handle);
+        }
 
         for mut ch in removed_channels {
             if let Some(waiter) = ch.outbound_waiter.take() {
@@ -1335,36 +1363,55 @@ impl L2capManager {
         }
     }
 
-    async fn reconcile_stale_handles(&self, reassembler: &mut L2capReassembler) {
-        let active = self.hci.active_handles();
-        let mut stale = std::collections::HashSet::<u16>::new();
+    async fn reconcile_stale_handles(
+        &self,
+        reassembler: &mut L2capReassembler,
+        tracked_epochs: &mut HashMap<u16, u64>,
+    ) {
+        let active_epochs = self.hci.active_handle_epochs();
+        let mut candidate_handles = std::collections::HashSet::<u16>::new();
+        candidate_handles.extend(tracked_epochs.keys().copied());
+        candidate_handles.extend(active_epochs.keys().copied());
+        candidate_handles.extend(reassembler.buffered_handles());
         {
             let chs = self.channels.lock().await;
             for &(h, _) in chs.keys() {
-                if !active.contains(&h) {
-                    stale.insert(h);
-                }
+                candidate_handles.insert(h);
             }
         }
         {
             let pending = self.pending_conn_reqs.lock().await;
             for &(h, _) in pending.keys() {
-                if !active.contains(&h) {
-                    stale.insert(h);
-                }
+                candidate_handles.insert(h);
             }
         }
         {
             let locks = self.acl_tx_locks.lock().await;
             for &h in locks.keys() {
-                if !active.contains(&h) {
-                    stale.insert(h);
-                }
+                candidate_handles.insert(h);
             }
         }
-        for h in stale {
-            reassembler.clear_handle(h);
-            self.cleanup_disconnected_handle(h).await;
+        for h in candidate_handles {
+            match active_epochs.get(&h).copied() {
+                None => {
+                    reassembler.clear_handle(h);
+                    tracked_epochs.remove(&h);
+                    self.cleanup_disconnected_handle(h).await;
+                }
+                Some(current_epoch) => {
+                    let epoch_changed = tracked_epochs.get(&h).copied() != Some(current_epoch);
+                    let has_stale_channel = {
+                        let chs = self.channels.lock().await;
+                        chs.values()
+                            .any(|ch| ch.handle == h && ch.conn_epoch != Some(current_epoch))
+                    };
+                    if epoch_changed || has_stale_channel {
+                        reassembler.clear_handle(h);
+                        tracked_epochs.insert(h, current_epoch);
+                        self.cleanup_handle_for_epoch(h, Some(current_epoch)).await;
+                    }
+                }
+            }
         }
     }
 }
@@ -1418,12 +1465,57 @@ fn spawn_l2cap_rx_loop(
     manager: Weak<L2capManager>,
     mut acl_rx: mpsc::Receiver<HciAclPacket>,
     mut hci_events: broadcast::Receiver<ParsedHciEvent>,
+    mut tracked_epochs: HashMap<u16, u64>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut reassembler = L2capReassembler::new();
         let mut events_open = true;
         loop {
             tokio::select! {
+                biased;
+                ev = hci_events.recv(), if events_open => {
+                    match ev {
+                        Ok(ParsedHciEvent::DisconnectionComplete { status: 0x00, handle, .. }) => {
+                            let Some(mgr) = manager.upgrade() else {
+                                break;
+                            };
+                            let clean_handle = handle & 0x0FFF;
+                            let active_epoch = mgr.hci.handle_connection_epoch(clean_handle);
+                            reassembler.clear_handle(clean_handle);
+                            if let Some(ep) = active_epoch {
+                                tracked_epochs.insert(clean_handle, ep);
+                            } else {
+                                tracked_epochs.remove(&clean_handle);
+                            }
+                            mgr.cleanup_handle_for_epoch(clean_handle, active_epoch).await;
+                        }
+                        Ok(ParsedHciEvent::ConnectionComplete { status: 0x00, handle, .. }) => {
+                            let Some(mgr) = manager.upgrade() else {
+                                break;
+                            };
+                            let clean_handle = handle & 0x0FFF;
+                            let active_epoch = mgr.hci.handle_connection_epoch(clean_handle);
+                            reassembler.clear_handle(clean_handle);
+                            if let Some(ep) = active_epoch {
+                                tracked_epochs.insert(clean_handle, ep);
+                            } else {
+                                tracked_epochs.remove(&clean_handle);
+                            }
+                            mgr.cleanup_handle_for_epoch(clean_handle, active_epoch).await;
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let Some(mgr) = manager.upgrade() else {
+                                break;
+                            };
+                            warn!(skipped, "L2CAP HCI event loop lagged; reconciling stale ACL handles");
+                            mgr.reconcile_stale_handles(&mut reassembler, &mut tracked_epochs).await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            events_open = false;
+                        }
+                    }
+                }
                 maybe_acl = acl_rx.recv() => {
                     let Some(acl) = maybe_acl else {
                         break;
@@ -1433,29 +1525,6 @@ fn spawn_l2cap_rx_loop(
                     };
                     if let Some(frame) = reassembler.push(acl) {
                         mgr.handle_frame(frame).await;
-                    }
-                }
-                ev = hci_events.recv(), if events_open => {
-                    match ev {
-                        Ok(ParsedHciEvent::DisconnectionComplete { status: 0x00, handle, .. }) => {
-                            let Some(mgr) = manager.upgrade() else {
-                                break;
-                            };
-                            let clean_handle = handle & 0x0FFF;
-                            reassembler.clear_handle(clean_handle);
-                            mgr.cleanup_disconnected_handle(clean_handle).await;
-                        }
-                        Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            let Some(mgr) = manager.upgrade() else {
-                                break;
-                            };
-                            warn!(skipped, "L2CAP HCI event loop lagged; reconciling stale ACL handles");
-                            mgr.reconcile_stale_handles(&mut reassembler).await;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            events_open = false;
-                        }
                     }
                 }
             }

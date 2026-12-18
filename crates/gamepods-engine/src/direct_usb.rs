@@ -146,6 +146,7 @@ pub struct DirectController {
     avrcp_sessions: Arc<tokio::sync::Mutex<Vec<Arc<AvrcpSession>>>>,
     ble_reader: Option<JoinHandle<()>>,
     ble_observations: mpsc::Receiver<BleProximityObservation>,
+    rt: tokio::runtime::Handle,
     cleaned_up: AtomicBool,
 }
 
@@ -162,15 +163,13 @@ impl Drop for DirectController {
         let l2cap = Arc::clone(&self.l2cap);
         let hci = Arc::clone(&self.hci);
         let avrcp_sessions = Arc::clone(&self.avrcp_sessions);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                for session in avrcp_sessions.lock().await.drain(..) {
-                    session.shutdown().await;
-                }
-                l2cap.shutdown().await;
-                hci.shutdown().await;
-            });
-        }
+        self.rt.spawn(async move {
+            for session in avrcp_sessions.lock().await.drain(..) {
+                session.shutdown().await;
+            }
+            l2cap.shutdown().await;
+            hci.shutdown().await;
+        });
     }
 }
 
@@ -235,8 +234,9 @@ impl DirectController {
             while let Some(channel) = incoming.recv().await {
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     tracing::warn!(
-                        "SDP server concurrency limit reached; dropping incoming channel"
+                        "SDP server concurrency limit reached; closing incoming channel"
                     );
+                    let _ = channel.close().await;
                     continue;
                 };
                 let srv = server.clone();
@@ -295,6 +295,7 @@ impl DirectController {
             avrcp_sessions,
             ble_reader,
             ble_observations,
+            rt: tokio::runtime::Handle::current(),
             cleaned_up: AtomicBool::new(false),
         })
     }
@@ -333,6 +334,7 @@ impl DirectController {
         struct AclGuard {
             hci: Arc<HciHost>,
             handle: Option<u16>,
+            rt: tokio::runtime::Handle,
         }
         impl AclGuard {
             fn disarm(&mut self) {
@@ -343,11 +345,9 @@ impl DirectController {
             fn drop(&mut self) {
                 if let Some(handle) = self.handle.take() {
                     let hci = Arc::clone(&self.hci);
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        rt.spawn(async move {
-                            let _ = hci.disconnect(handle, 0x13).await;
-                        });
-                    }
+                    self.rt.spawn(async move {
+                        let _ = hci.disconnect(handle, 0x13).await;
+                    });
                 }
             }
         }
@@ -381,6 +381,7 @@ impl DirectController {
         let mut acl_guard = AclGuard {
             hci: Arc::clone(&self.hci),
             handle: Some(connection.handle),
+            rt: self.rt.clone(),
         };
         // Subscribe before authentication/encryption so no disconnect or encryption-drop
         // event can be missed during AVDTP setup.
@@ -629,6 +630,7 @@ impl DirectController {
             microphone_playing,
             control,
             local_addr: self.hci.local_bd_addr(),
+            rt: tokio::runtime::Handle::current(),
             cleaned_up: AtomicBool::new(false),
         })
     }
@@ -797,6 +799,7 @@ pub struct DirectStream {
     microphone_playing: watch::Sender<bool>,
     control: Option<AacpLink>,
     local_addr: BdAddr,
+    rt: tokio::runtime::Handle,
     cleaned_up: AtomicBool,
 }
 
@@ -812,15 +815,13 @@ impl Drop for DirectStream {
         let session = Arc::clone(&self.session);
         let seid = self.seid;
         let handle = self.handle;
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = hci.set_streaming(false).await;
-                let _ = hci.write_scan_enable(ScanEnable::PageOnly).await;
-                let _ = session.close(seid).await;
-                session.shutdown().await;
-                let _ = hci.disconnect(handle, 0x13).await;
-            });
-        }
+        self.rt.spawn(async move {
+            let _ = hci.set_streaming(false).await;
+            let _ = hci.write_scan_enable(ScanEnable::PageOnly).await;
+            let _ = session.close(seid).await;
+            session.shutdown().await;
+            let _ = hci.disconnect(handle, 0x13).await;
+        });
     }
 }
 

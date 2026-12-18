@@ -52,6 +52,11 @@ pub const DEFAULT_MIN_CONFIRM_SAMPLES: u8 = 2;
 /// Default maximum gap (ms) between consecutive in-range confirmation samples in a burst.
 pub const DEFAULT_CONFIRM_WINDOW_MS: u64 = 2_500;
 
+/// Maximum number of distinct BLE addresses retained simultaneously in [`ProximityTracker`].
+///
+/// Caps memory usage against randomized BLE address floods while preserving near-field devices.
+pub const MAX_TRACKED_DEVICES: usize = 64;
+
 /// Decoded Apple Continuity Type `0x07` Proximity Pairing packet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProximityPairingPacket {
@@ -592,6 +597,12 @@ impl ProximityTracker {
         self.config
     }
 
+    /// Returns the number of currently tracked BLE device addresses.
+    #[must_use]
+    pub fn devices_len(&self) -> usize {
+        self.devices.len()
+    }
+
     fn expire_model_memory(&mut self, now_ms: u64) {
         let mem_timeout = self.config.memory_timeout_ms;
         self.model_memory
@@ -705,6 +716,53 @@ impl ProximityTracker {
         }
 
         // 3. Genuine open charging case (`case_open == true`) or explicit pairing mode (`0x00`).
+        //    Before admitting an unseen BLE address, cap `self.devices` to `MAX_TRACKED_DEVICES`:
+        //    first prune stale entries, then evict the oldest out-of-range entry (or drop far-field
+        //    unseen devices if every tracked slot is currently near-field; otherwise evict oldest).
+        if !self.devices.contains_key(address) && self.devices.len() >= MAX_TRACKED_DEVICES {
+            self.prune_stale(now_ms);
+            if self.devices.len() >= MAX_TRACKED_DEVICES {
+                let trigger = self.config.trigger_rssi_dbm;
+                let evict_key = self
+                    .devices
+                    .iter()
+                    .filter(|(_, dev)| dev.smoothed_rssi_dbm < trigger)
+                    .min_by(|(a_addr, a), (b_addr, b)| {
+                        a.last_seen_ms
+                            .cmp(&b.last_seen_ms)
+                            .then_with(|| a.smoothed_rssi_dbm.total_cmp(&b.smoothed_rssi_dbm))
+                            .then_with(|| a_addr.cmp(b_addr))
+                    })
+                    .map(|(addr, _)| addr.clone())
+                    .or_else(|| {
+                        if rssi_f < trigger {
+                            None
+                        } else {
+                            self.devices
+                                .iter()
+                                .min_by(|(a_addr, a), (b_addr, b)| {
+                                    a.last_seen_ms
+                                        .cmp(&b.last_seen_ms)
+                                        .then_with(|| {
+                                            a.smoothed_rssi_dbm.total_cmp(&b.smoothed_rssi_dbm)
+                                        })
+                                        .then_with(|| a_addr.cmp(b_addr))
+                                })
+                                .map(|(addr, _)| addr.clone())
+                        }
+                    });
+                if let Some(key) = evict_key {
+                    self.devices.remove(&key);
+                } else {
+                    return ProximityEvent::Updated {
+                        address: address.to_owned(),
+                        smoothed_rssi_dbm: rssi_f,
+                        in_range: false,
+                    };
+                }
+            }
+        }
+
         let mem = self.model_memory.entry(model_pid).or_default();
         let lid_flipped = !pairing_mode
             && mem
@@ -1386,5 +1444,73 @@ mod tests {
         assert!(
             matches!(ev2, ProximityEvent::ShowPopup { smoothed_rssi_dbm, .. } if smoothed_rssi_dbm.is_finite())
         );
+    }
+
+    #[test]
+    fn randomized_ble_address_flood_is_capped_and_preserves_near_field_devices() {
+        let mut tracker = ProximityTracker::default();
+        let open_pkt = sample_pro3_packet(0x01, true, 1);
+
+        // Track one legitimate near-field device on the desk.
+        let desk_addr = "AA:BB:CC:DD:EE:01";
+        let _ = tracker.observe(desk_addr, -32, open_pkt.clone(), 1_000);
+        let ev = tracker.observe(desk_addr, -32, open_pkt.clone(), 1_200);
+        assert!(matches!(ev, ProximityEvent::ShowPopup { .. }));
+
+        // Flood with 500 distinct randomized BLE addresses broadcasting open-case Continuity 0x07
+        // frames from far-field (-60 dBm) within the stale window.
+        for i in 0..500u32 {
+            let addr = format!(
+                "02:00:00:{:02X}:{:02X}:{:02X}",
+                (i >> 16) & 0xFF,
+                (i >> 8) & 0xFF,
+                i & 0xFF
+            );
+            let _ = tracker.observe(&addr, -60, open_pkt.clone(), 1_500 + u64::from(i));
+            assert!(
+                tracker.devices_len() <= MAX_TRACKED_DEVICES,
+                "tracked device table exceeded cap at far-field iteration {i}"
+            );
+        }
+        assert_eq!(tracker.devices_len(), MAX_TRACKED_DEVICES);
+        assert!(
+            tracker.get(desk_addr).is_some(),
+            "far-field flood must evict out-of-range entries before a near-field device"
+        );
+
+        // Flood with 500 distinct randomized near-field addresses (-34 dBm): table must remain capped.
+        for i in 0..500u32 {
+            let addr = format!(
+                "06:00:00:{:02X}:{:02X}:{:02X}",
+                (i >> 16) & 0xFF,
+                (i >> 8) & 0xFF,
+                i & 0xFF
+            );
+            let _ = tracker.observe(&addr, -34, open_pkt.clone(), 2_500 + u64::from(i));
+            assert!(
+                tracker.devices_len() <= MAX_TRACKED_DEVICES,
+                "tracked device table exceeded cap at near-field iteration {i}"
+            );
+        }
+        assert_eq!(tracker.devices_len(), MAX_TRACKED_DEVICES);
+
+        // When all 64 slots are near-field, an unseen far-field device is dropped without evicting any slot.
+        let far_addr = "0A:00:00:00:00:01";
+        let ev = tracker.observe(far_addr, -65, open_pkt.clone(), 3_500);
+        assert!(matches!(
+            ev,
+            ProximityEvent::Updated {
+                in_range: false,
+                ..
+            }
+        ));
+        assert!(tracker.get(far_addr).is_none());
+        assert_eq!(tracker.devices_len(), MAX_TRACKED_DEVICES);
+
+        // Advancing past stale_timeout_ms causes observe() to prune all stale entries before inserting.
+        let fresh_addr = "0E:00:00:00:00:01";
+        let _ = tracker.observe(fresh_addr, -34, open_pkt, 20_000);
+        assert_eq!(tracker.devices_len(), 1);
+        assert!(tracker.get(fresh_addr).is_some());
     }
 }
