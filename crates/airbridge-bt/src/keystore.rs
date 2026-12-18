@@ -542,6 +542,7 @@ impl KeyStore {
     fn write_atomic(&self, data: &KeyStoreFile) -> BtResult<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
+                #[cfg(unix)]
                 let existed = parent.exists();
                 fs::create_dir_all(parent)?;
                 #[cfg(unix)]
