@@ -2230,48 +2230,6 @@ pub fn rename_pico_output(new_name: Option<&str>) -> Result<Option<String>, Plat
     Ok(Some(format!("{target} ({})", ep.interface_name)))
 }
 
-#[cfg(test)]
-mod pico_endpoint_tests {
-    use super::*;
-
-    /// Live-hardware smoke test: renames an attached Windows `USBPods` endpoint to
-    /// `"GamePods Pro 3"` and immediately reverts it back to `"Headphones"`.
-    #[test]
-    #[ignore]
-    fn live_rename_and_revert_pico_output() {
-        let renamed = rename_pico_output(Some("GamePods Pro 3"))
-            .expect("rename_pico_output(Some) failed")
-            .expect("no active USBPods render endpoint found");
-        assert!(
-            renamed.starts_with("GamePods Pro 3 (")
-                && renamed.to_ascii_lowercase().contains("usbpods"),
-            "unexpected renamed label: {renamed}"
-        );
-        let after_rename = active_render_endpoints()
-            .unwrap()
-            .into_iter()
-            .find(|e| e.interface_name.to_ascii_lowercase().contains("usbpods"))
-            .expect("endpoint disappeared after rename");
-        assert_eq!(after_rename.name, "GamePods Pro 3");
-
-        let reverted = rename_pico_output(None)
-            .expect("rename_pico_output(None) failed")
-            .expect("no active USBPods render endpoint found on revert");
-        assert!(
-            reverted.starts_with("Headphones (")
-                && reverted.to_ascii_lowercase().contains("usbpods"),
-            "unexpected reverted label: {reverted}"
-        );
-        let after_revert = active_render_endpoints()
-            .unwrap()
-            .into_iter()
-            .find(|e| e.interface_name.to_ascii_lowercase().contains("usbpods"))
-            .expect("endpoint disappeared after revert");
-        assert_eq!(after_revert.name, PICO_OUTPUT_DEFAULT_NAME);
-        println!("VERIFIED LIVE RENAME: {renamed} -> {reverted}");
-    }
-}
-
 /// Returns the current display name (`"<desc> (<interface>)"`) of the active virtual speaker, if any.
 #[must_use]
 pub fn current_virtual_output_display() -> Option<String> {
@@ -2345,5 +2303,47 @@ impl DriverSetupHelper for WindowsDriverSetupHelper {
                 .into(),
             udev_rule: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod pico_endpoint_tests {
+    use super::*;
+
+    /// Live-hardware smoke test: renames an attached Windows `USBPods` endpoint to
+    /// `"GamePods Pro 3"` and immediately reverts it back to `"Headphones"`.
+    #[test]
+    #[ignore]
+    fn live_rename_and_revert_pico_output() {
+        let renamed = rename_pico_output(Some("GamePods Pro 3"))
+            .expect("rename_pico_output(Some) failed")
+            .expect("no active USBPods render endpoint found");
+        assert!(
+            renamed.starts_with("GamePods Pro 3 (")
+                && renamed.to_ascii_lowercase().contains("usbpods"),
+            "unexpected renamed label: {renamed}"
+        );
+        let after_rename = active_render_endpoints()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.interface_name.to_ascii_lowercase().contains("usbpods"))
+            .expect("endpoint disappeared after rename");
+        assert_eq!(after_rename.name, "GamePods Pro 3");
+
+        let reverted = rename_pico_output(None)
+            .expect("rename_pico_output(None) failed")
+            .expect("no active USBPods render endpoint found on revert");
+        assert!(
+            reverted.starts_with("Headphones (")
+                && reverted.to_ascii_lowercase().contains("usbpods"),
+            "unexpected reverted label: {reverted}"
+        );
+        let after_revert = active_render_endpoints()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.interface_name.to_ascii_lowercase().contains("usbpods"))
+            .expect("endpoint disappeared after revert");
+        assert_eq!(after_revert.name, PICO_OUTPUT_DEFAULT_NAME);
+        println!("VERIFIED LIVE RENAME: {renamed} -> {reverted}");
     }
 }
