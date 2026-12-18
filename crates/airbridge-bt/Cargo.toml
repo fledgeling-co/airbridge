@@ -1,0 +1,18 @@
+[package]
+name = "airbridge-bt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Clean-room pure-Rust cross-platform USB Bluetooth Classic & BLE host stack for low-latency AirPods audio"
+
+[dependencies]
+airbridge-protocol.workspace = true
+nusb = { version = "0.2", features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tracing.workspace = true

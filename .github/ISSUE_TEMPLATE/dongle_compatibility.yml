@@ -1,5 +1,5 @@
 name: USB Bluetooth Dongle Compatibility Report
-description: Report test results or quirks for a USB Bluetooth adapter with gamepods-core
+description: Report test results or quirks for a USB Bluetooth adapter with airbridge
 labels: ["hardware", "dongle"]
 body:
   - type: input
@@ -38,7 +38,7 @@ body:
     id: trace
     attributes:
       label: Probe Output & `RUST_LOG=debug` Notes
-      description: Paste `gamepods-core probe` output and any HCI errors or disconnect reasons.
+      description: Paste `airbridge probe` output and any HCI errors or disconnect reasons.
       render: text
     validations:
       required: true

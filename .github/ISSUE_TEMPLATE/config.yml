@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability (Private Advisory)
-    url: https://github.com/lprhodes/gamepods-core/security/advisories/new
+    url: https://github.com/fledgeling-co/airbridge/security/advisories/new
     about: Please report security bugs privately instead of opening a public issue.

@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in gamepods-protocol, gamepods-bt, gamepods-audio, or gamepods-engine
+description: Report a bug in airbridge-protocol, airbridge-bt, airbridge-audio, or airbridge-engine
 labels: ["bug"]
 body:
   - type: textarea
@@ -14,10 +14,10 @@ body:
     attributes:
       label: Affected Crate
       options:
-        - gamepods-protocol
-        - gamepods-bt
-        - gamepods-audio
-        - gamepods-engine / gamepods-core CLI
+        - airbridge-protocol
+        - airbridge-bt
+        - airbridge-audio
+        - airbridge-engine / airbridge CLI
         - Unknown / Multiple
     validations:
       required: true
@@ -36,6 +36,6 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs / Output of `gamepods-core probe`
+      label: Logs / Output of `airbridge probe`
       description: Redact personal MAC addresses if preferred.
       render: text

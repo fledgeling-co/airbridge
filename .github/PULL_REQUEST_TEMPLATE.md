@@ -4,10 +4,10 @@
 
 ## Crates Affected
 
-- [ ] `gamepods-protocol` (zero-OS codecs & state machines)
-- [ ] `gamepods-bt` (USB Bluetooth Classic/BLE host stack)
-- [ ] `gamepods-audio` (capture, pacing, EQ/DSP, SBC/FDK-AAC codecs)
-- [ ] `gamepods-engine` (Gaming Mode session & `gamepods-core` CLI)
+- [ ] `airbridge-protocol` (zero-OS codecs & state machines)
+- [ ] `airbridge-bt` (USB Bluetooth Classic/BLE host stack)
+- [ ] `airbridge-audio` (capture, pacing, EQ/DSP, SBC/FDK-AAC codecs)
+- [ ] `airbridge-engine` (Gaming Mode session & `airbridge` CLI)
 - [ ] Docs / CI / Tooling
 
 ## Verification
@@ -27,7 +27,7 @@
 
 ## Boundary & Safety Checklist
 
-- [ ] `gamepods-protocol` introduces **zero** OS/USB/audio/runtime dependencies.
+- [ ] `airbridge-protocol` introduces **zero** OS/USB/audio/runtime dependencies.
 - [ ] Audio callback paths perform **zero** heap allocations and **zero** blocking locks (`try_lock` only).
 - [ ] Untrusted Bluetooth/BLE/AACP inputs are bounds-checked and cannot panic.
 - [ ] No GPL-only dependencies, FDK-AAC binaries, or private keys (`keys.json`, `.env`) were added.

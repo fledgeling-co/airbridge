@@ -41,37 +41,37 @@ jobs:
             os: ubuntu-24.04
             install_linux_deps: true
             archive: tar.gz
-            bin: gamepods-core
+            bin: airbridge
             cross: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             install_linux_deps: true
             archive: tar.gz
-            bin: gamepods-core
+            bin: airbridge
             cross: false
           - target: aarch64-apple-darwin
             os: macos-15
             install_linux_deps: false
             archive: tar.gz
-            bin: gamepods-core
+            bin: airbridge
             cross: false
           - target: x86_64-apple-darwin
             os: macos-15
             install_linux_deps: false
             archive: tar.gz
-            bin: gamepods-core
+            bin: airbridge
             cross: true
           - target: x86_64-pc-windows-msvc
             os: windows-2025
             install_linux_deps: false
             archive: zip
-            bin: gamepods-core.exe
+            bin: airbridge.exe
             cross: false
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             install_linux_deps: false
             archive: zip
-            bin: gamepods-core.exe
+            bin: airbridge.exe
             cross: false
 
     steps:
@@ -96,7 +96,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin gamepods-core
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin airbridge
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
@@ -106,7 +106,7 @@ jobs:
           RAW_TAG="${GITHUB_REF_NAME:-dev}"
           TAG="$(printf '%s' "${RAW_TAG}" | sed 's/[^A-Za-z0-9._-]/-/g')"
           TAG="${TAG:-dev}"
-          STAGE="gamepods-core-${TAG}-${{ matrix.target }}"
+          STAGE="airbridge-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
           cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
@@ -121,7 +121,7 @@ jobs:
           $RawTag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
           $Tag = $RawTag -replace '[^A-Za-z0-9._-]', '-'
           if ([string]::IsNullOrEmpty($Tag)) { $Tag = "dev" }
-          $Stage = "gamepods-core-$Tag-${{ matrix.target }}"
+          $Stage = "airbridge-$Tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist\$Stage" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$Stage\"
           Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist\$Stage\"
@@ -164,6 +164,6 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GH_REPO}" \
-            --title "gamepods-core ${GITHUB_REF_NAME}" \
+            --title "airbridge ${GITHUB_REF_NAME}" \
             --generate-notes \
             dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt

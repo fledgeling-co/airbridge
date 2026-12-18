@@ -49,19 +49,19 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
-      - name: Enforce zero-OS dependency allowlist on gamepods-protocol
+      - name: Enforce zero-OS dependency allowlist on airbridge-protocol
         run: |
           set -euo pipefail
-          TREE="$(cargo tree --locked -p gamepods-protocol --edges normal)"
+          TREE="$(cargo tree --locked -p airbridge-protocol --edges normal)"
           echo "$TREE"
           for forbidden in nusb cpal hidapi tokio windows objc2 libc libloading; do
             if echo "$TREE" | grep -Eq "(^|[^a-zA-Z0-9_-])${forbidden} v"; then
-              echo "ERROR: forbidden OS/runtime dependency '${forbidden}' leaked into gamepods-protocol!" >&2
+              echo "ERROR: forbidden OS/runtime dependency '${forbidden}' leaked into airbridge-protocol!" >&2
               exit 1
             fi
           done
 
-      - name: Verify gamepods-protocol compiles for all 5 mobile targets (iOS & Android)
+      - name: Verify airbridge-protocol compiles for all 5 mobile targets (iOS & Android)
         run: |
           for target in \
             aarch64-apple-ios \
@@ -70,8 +70,8 @@ jobs:
             aarch64-linux-android \
             x86_64-linux-android
           do
-            echo "==> Checking gamepods-protocol for ${target}"
-            cargo check --locked -p gamepods-protocol --target "${target}"
+            echo "==> Checking airbridge-protocol for ${target}"
+            cargo check --locked -p airbridge-protocol --target "${target}"
           done
 
   build-and-test:
@@ -144,10 +144,10 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Release build (native)
-        run: cargo build --release --locked --bin gamepods-core
+        run: cargo build --release --locked --bin airbridge
 
       - name: Clippy & release build (macOS Intel x86_64 cross-target)
         if: matrix.extra_cross_target != ''
         run: |
           cargo clippy --workspace --all-targets --locked --target ${{ matrix.extra_cross_target }} -- -D warnings
-          cargo build --release --locked --target ${{ matrix.extra_cross_target }} --bin gamepods-core
+          cargo build --release --locked --target ${{ matrix.extra_cross_target }} --bin airbridge

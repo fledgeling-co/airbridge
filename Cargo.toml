@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/gamepods-protocol",
-    "crates/gamepods-bt",
-    "crates/gamepods-audio",
-    "crates/gamepods-engine",
+    "crates/airbridge-protocol",
+    "crates/airbridge-bt",
+    "crates/airbridge-audio",
+    "crates/airbridge-engine",
 ]
 
 [workspace.package]
@@ -12,13 +12,13 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-authors = ["Luke Rhodes", "GamePods Core Contributors"]
-repository = "https://github.com/lprhodes/gamepods-core"
+authors = ["Luke Rhodes", "AirBridge Contributors"]
+repository = "https://github.com/fledgeling-co/airbridge"
 
 [workspace.dependencies]
-gamepods-protocol = { path = "crates/gamepods-protocol" }
-gamepods-bt = { path = "crates/gamepods-bt" }
-gamepods-audio = { path = "crates/gamepods-audio" }
+airbridge-protocol = { path = "crates/airbridge-protocol" }
+airbridge-bt = { path = "crates/airbridge-bt" }
+airbridge-audio = { path = "crates/airbridge-audio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
