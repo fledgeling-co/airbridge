@@ -28,7 +28,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(target_os = "windows")'.dependencies]
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Media_Control",
     "Win32_Devices_Properties",
