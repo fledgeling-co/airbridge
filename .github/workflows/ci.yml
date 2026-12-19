@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -76,45 +77,14 @@ jobs:
             cargo check --locked -p airbridge-protocol --target "${target}"
           done
 
-  build-and-test:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x64 (native)
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            install_linux_deps: true
-            extra_cross_target: ""
-          - name: Linux ARM64 (native)
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            install_linux_deps: true
-            extra_cross_target: ""
-          - name: Windows x64 (native)
-            os: windows-2025
-            target: x86_64-pc-windows-msvc
-            install_linux_deps: false
-            extra_cross_target: ""
-          - name: Windows ARM64 (native)
-            os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            install_linux_deps: false
-            extra_cross_target: ""
-          - name: macOS ARM64 (native) + Intel x64 (cross)
-            os: macos-15
-            target: aarch64-apple-darwin
-            install_linux_deps: false
-            extra_cross_target: x86_64-apple-darwin
-
+  linux-x64:
+    name: Linux x64 (native)
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux native prerequisites
-        if: matrix.install_linux_deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
@@ -124,22 +94,175 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
-          targets: ${{ matrix.extra_cross_target }}
 
       - name: Assert expected Rust host triple
         shell: bash
         run: |
           HOST="$(rustc -vV | awk '/^host:/ {print $2}')"
           echo "Detected host triple: ${HOST}"
-          if [[ "${HOST}" != "${{ matrix.target }}" ]]; then
-            echo "ERROR: expected host triple '${{ matrix.target }}', got '${HOST}'" >&2
+          if [[ "${HOST}" != "x86_64-unknown-linux-gnu" ]]; then
+            echo "ERROR: expected host triple 'x86_64-unknown-linux-gnu', got '${HOST}'" >&2
             exit 1
           fi
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: ${{ matrix.target }}
+          key: x86_64-unknown-linux-gnu
+
+      - name: Clippy (native)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (native)
+        run: cargo test --workspace --locked
+
+      - name: Release build (native)
+        run: cargo build --release --locked --bin airbridge
+
+  linux-arm64:
+    name: Linux ARM64 (native)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux native prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Assert expected Rust host triple
+        shell: bash
+        run: |
+          HOST="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "Detected host triple: ${HOST}"
+          if [[ "${HOST}" != "aarch64-unknown-linux-gnu" ]]; then
+            echo "ERROR: expected host triple 'aarch64-unknown-linux-gnu', got '${HOST}'" >&2
+            exit 1
+          fi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: aarch64-unknown-linux-gnu
+
+      - name: Clippy (native)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (native)
+        run: cargo test --workspace --locked
+
+      - name: Release build (native)
+        run: cargo build --release --locked --bin airbridge
+
+  windows-x64:
+    name: Windows x64 (native)
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Assert expected Rust host triple
+        shell: bash
+        run: |
+          HOST="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "Detected host triple: ${HOST}"
+          if [[ "${HOST}" != "x86_64-pc-windows-msvc" ]]; then
+            echo "ERROR: expected host triple 'x86_64-pc-windows-msvc', got '${HOST}'" >&2
+            exit 1
+          fi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: x86_64-pc-windows-msvc
+
+      - name: Clippy (native)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (native)
+        run: cargo test --workspace --locked
+
+      - name: Release build (native)
+        run: cargo build --release --locked --bin airbridge
+
+  windows-arm64:
+    name: Windows ARM64 (native)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Assert expected Rust host triple
+        shell: bash
+        run: |
+          HOST="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "Detected host triple: ${HOST}"
+          if [[ "${HOST}" != "aarch64-pc-windows-msvc" ]]; then
+            echo "ERROR: expected host triple 'aarch64-pc-windows-msvc', got '${HOST}'" >&2
+            exit 1
+          fi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: aarch64-pc-windows-msvc
+
+      - name: Clippy (native)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (native)
+        run: cargo test --workspace --locked
+
+      - name: Release build (native)
+        run: cargo build --release --locked --bin airbridge
+
+  macos:
+    name: macOS ARM64 (native) + Intel x64 (cross)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          targets: x86_64-apple-darwin
+
+      - name: Assert expected Rust host triple
+        shell: bash
+        run: |
+          HOST="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "Detected host triple: ${HOST}"
+          if [[ "${HOST}" != "aarch64-apple-darwin" ]]; then
+            echo "ERROR: expected host triple 'aarch64-apple-darwin', got '${HOST}'" >&2
+            exit 1
+          fi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: aarch64-apple-darwin
 
       - name: Clippy (native)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -151,7 +274,6 @@ jobs:
         run: cargo build --release --locked --bin airbridge
 
       - name: Clippy & release build (macOS Intel x86_64 cross-target)
-        if: matrix.extra_cross_target != ''
         run: |
-          cargo clippy --workspace --all-targets --locked --target ${{ matrix.extra_cross_target }} -- -D warnings
-          cargo build --release --locked --target ${{ matrix.extra_cross_target }} --bin airbridge
+          cargo clippy --workspace --all-targets --locked --target x86_64-apple-darwin -- -D warnings
+          cargo build --release --locked --target x86_64-apple-darwin --bin airbridge
