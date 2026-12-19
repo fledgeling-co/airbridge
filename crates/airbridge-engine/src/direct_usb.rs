@@ -213,6 +213,7 @@ impl DirectController {
         })?;
         let keys = KeyStore::open(key_path).map_err(|error| error.to_string())?;
         let hci = HciHost::new(transport, Some(keys));
+        hci.set_acl_flow_control(true);
         let setup = async {
             hci.initialize(Some("GamePods")).await?;
             L2capManager::start(hci.clone()).await
@@ -538,6 +539,8 @@ impl DirectController {
         let (mic_updates, mic_receiver) = mpsc::channel(2);
         let microphone = monitor_microphone(playback.microphone.clone(), playing, mic_updates);
         let control_channel = control.as_ref().map(|link| Arc::clone(&link.channel));
+        let tx_stalled = Arc::new(AtomicBool::new(false));
+        let tx_stalled_pcm = Arc::clone(&tx_stalled);
         let pcm = stream_pcm(
             session.clone(),
             pacer,
@@ -548,6 +551,7 @@ impl DirectController {
             reset_needed.clone(),
             adjust_generation.clone(),
             control_channel,
+            tx_stalled_pcm,
         );
         let hci_cleanup = Arc::clone(&self.hci);
         let hci_diag = Arc::clone(&self.hci);
@@ -630,6 +634,7 @@ impl DirectController {
             microphone_playing,
             control,
             local_addr: self.hci.local_bd_addr(),
+            tx_stalled,
             rt: tokio::runtime::Handle::current(),
             cleaned_up: AtomicBool::new(false),
         })
@@ -799,6 +804,7 @@ pub struct DirectStream {
     microphone_playing: watch::Sender<bool>,
     control: Option<AacpLink>,
     local_addr: BdAddr,
+    tx_stalled: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
     cleaned_up: AtomicBool,
 }
@@ -902,6 +908,17 @@ impl DirectStream {
     }
     pub fn is_running(&self) -> bool {
         self.audio.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Returns the local USB Bluetooth adapter address associated with this stream.
+    pub fn local_addr(&self) -> BdAddr {
+        self.local_addr
+    }
+
+    /// Returns `true` if the stream exited because HCI ACL TX flow-control credits stalled
+    /// (indicating the USB controller queue should be reset before reconnecting).
+    pub fn ended_with_tx_stall(&self) -> bool {
+        self.tx_stalled.load(Ordering::Acquire)
     }
 
     pub fn delay_ms(&self) -> Option<f32> {
@@ -1230,6 +1247,7 @@ async fn stream_pcm(
     reset_needed: Arc<AtomicBool>,
     adjust_generation: Arc<AtomicU64>,
     control_channel: Option<Arc<L2capChannel>>,
+    tx_stalled: Arc<AtomicBool>,
 ) {
     let codec = encoder.codec();
     let mut rtp = RtpFramer::new(codec, rand::random());
@@ -1405,6 +1423,9 @@ async fn stream_pcm(
                     Ok(Some(packets)) => {
                         for packet in packets.as_slice() {
                             if let Err(error) = session.send_rtp_packet(packet, codec).await {
+                                if error.to_string().contains("credits exhausted") {
+                                    tx_stalled.store(true, Ordering::Release);
+                                }
                                 tracing::warn!(%error, "USB Bluetooth audio ended");
                                 return;
                             }

@@ -142,6 +142,7 @@ pub fn should_teardown_controller_on_error(err: &str) -> bool {
         || lower.contains("0x0b")
         || lower.contains("connection already exists")
         || lower.contains("0x0c")
+        || lower.contains("credits exhausted")
 }
 
 /// Applies live Gaming Mode / jitter-buffer settings to an active [`DirectStream`]:
@@ -247,10 +248,31 @@ impl DirectUsbSession {
             .ok_or_else(|| "USB Bluetooth controller is unavailable.".into())
     }
 
-    /// Stops only the active audio stream while keeping the USB HCI controller open.
+    /// Stops only the active audio stream while keeping the USB HCI controller open,
+    /// unless the stream exited with a controller TX credit stall (in which case the
+    /// controller is reset cleanly so the next reconnect never reuses a wedged handle).
     pub async fn stop_stream(&mut self) {
+        let tx_stalled = self
+            .stream
+            .as_ref()
+            .is_some_and(DirectStream::ended_with_tx_stall);
         if let (Some(controller), Some(stream)) = (&self.controller, self.stream.take()) {
             stream.stop(controller).await;
+        }
+        let credits_stuck = self
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.hci.acl_credits_in_flight().0 > 0);
+        if tx_stalled || credits_stuck {
+            warn!(
+                tx_stalled,
+                credits_stuck,
+                "Tearing down USB HCI controller after ACL TX stall so next reconnect starts clean"
+            );
+            if let Some(controller) = self.controller.take() {
+                controller.shutdown().await;
+            }
+            self.opened_vid_pid = None;
         }
     }
 
@@ -293,6 +315,15 @@ impl DirectUsbSession {
             if stream.addr == peer && stream.is_running() {
                 return Ok(peer.to_string());
             }
+            self.disconnect().await;
+        } else if self
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.hci.acl_credits_in_flight().0 > 0)
+        {
+            warn!(
+                "Resetting USB HCI controller with leftover in-flight ACL credits before reconnect"
+            );
             self.disconnect().await;
         }
 
@@ -391,6 +422,9 @@ mod tests {
         ));
         assert!(should_teardown_controller_on_error(
             "HCI error 0x0B (Connection Already Exists)"
+        ));
+        assert!(should_teardown_controller_on_error(
+            "HCI ACL TX credits exhausted (8/8 in flight on handle 0x0081)"
         ));
         assert!(!should_teardown_controller_on_error("Page timeout (0x04)"));
     }

@@ -6394,3 +6394,97 @@ async fn avrcp_ipid_response_fails_waiter_and_unmatched_register_notification_ig
     l2cap.shutdown().await;
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn acl_flow_control_caps_inflight_and_releases_on_completion_disconnect_and_timeout() {
+    let (transport, mut ctrl) = MemoryTransport::pair();
+    let host = HciHost::new(transport, None);
+    host.set_acl_flow_control(true);
+    host.set_acl_flow_control_timeout(Duration::from_millis(80));
+
+    // Respond to Read_Buffer_Size with total_acl_packets = 2.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let ctrl_task = tokio::spawn(async move {
+        if let Some(MockHostTx::Command(cmd)) = ctrl.recv().await {
+            assert_eq!(cmd.opcode, opcodes::READ_BUFFER_SIZE);
+            ctrl.send_event(ev_command_complete(
+                opcodes::READ_BUFFER_SIZE,
+                &[0x00, 0xFD, 0x03, 0x40, 0x02, 0x00, 0x00, 0x00],
+            ))
+            .unwrap();
+        }
+        let _ = done_tx.send(ctrl);
+    });
+    let buf = host.read_buffer_size().await.unwrap();
+    assert_eq!(buf.total_acl_packets, 2);
+    ctrl_task.await.unwrap();
+    let ctrl = done_rx.await.unwrap();
+
+    let handle: u16 = 0x0081;
+    // First 2 sends consume all 2 controller credits immediately.
+    host.send_acl(handle, PacketBoundaryFlag::FirstNonFlushable, vec![1, 2])
+        .await
+        .unwrap();
+    host.send_acl(handle, PacketBoundaryFlag::FirstNonFlushable, vec![3, 4])
+        .await
+        .unwrap();
+    assert_eq!(host.acl_credits_in_flight(), (2, 2));
+
+    // 3rd send must block until Number_Of_Completed_Packets returns 1 credit.
+    let host_sender = host.clone();
+    let send3 = tokio::spawn(async move {
+        host_sender
+            .send_acl(handle, PacketBoundaryFlag::FirstNonFlushable, vec![5, 6])
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !send3.is_finished(),
+        "3rd ACL send must wait while 2/2 controller credits are in flight"
+    );
+
+    // Return 1 credit via HCI_Number_Of_Completed_Packets (event 0x13).
+    ctrl.send_event(HciEvent::new(
+        events::NUMBER_OF_COMPLETED_PACKETS,
+        vec![0x01, (handle & 0xFF) as u8, (handle >> 8) as u8, 0x01, 0x00],
+    ))
+    .unwrap();
+    send3
+        .await
+        .unwrap()
+        .expect("3rd send should unblock on completion");
+    assert_eq!(host.acl_credits_in_flight(), (2, 2));
+
+    // With 2/2 credits stuck and no completions arriving, 4th send times out cleanly.
+    let err = host
+        .send_acl(handle, PacketBoundaryFlag::FirstNonFlushable, vec![7, 8])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, BtError::Timeout(_)),
+        "expected credit exhaustion Timeout, got {err:?}"
+    );
+    assert_eq!(host.acl_credits_in_flight(), (2, 2));
+
+    // DisconnectionComplete releases all credits held by the dropped handle.
+    ctrl.send_event(HciEvent::new(
+        events::DISCONNECTION_COMPLETE,
+        vec![
+            0x00, // status OK
+            (handle & 0xFF) as u8,
+            (handle >> 8) as u8,
+            0x08, // Connection Timeout
+        ],
+    ))
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(host.acl_credits_in_flight(), (0, 2));
+
+    // Fresh handle 0x0080 can now send immediately.
+    host.send_acl(0x0080, PacketBoundaryFlag::FirstNonFlushable, vec![9, 10])
+        .await
+        .unwrap();
+    assert_eq!(host.acl_credits_in_flight(), (1, 2));
+
+    host.shutdown().await;
+}

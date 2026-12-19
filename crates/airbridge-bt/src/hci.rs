@@ -9,7 +9,7 @@ use crate::transport::{
 };
 use crate::types::{BdAddr, LinkKey};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -17,6 +17,11 @@ use tracing::{debug, trace, warn};
 
 /// Default timeout for waiting on HCI `CommandComplete` / `CommandStatus`.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for waiting on a controller HCI ACL TX buffer credit when ACL flow control
+/// is enabled. Bound prevents indefinite audio hangs if a controller stops returning
+/// `Number_Of_Completed_Packets` (e.g. wedged baseband queue).
+pub const DEFAULT_ACL_CREDIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Standard General/Unlimited Inquiry Access Code (GIAC LAP `0x9E8B33`).
 pub const GIAC_LAP: [u8; 3] = [0x33, 0x8B, 0x9E];
@@ -921,6 +926,198 @@ impl HciCmdClient {
     }
 }
 
+struct AclCreditState {
+    enabled: bool,
+    max_credits: u16,
+    total_in_flight: u16,
+    in_flight_by_handle: HashMap<u16, u16>,
+    wait_timeout: Duration,
+    generation: u64,
+}
+
+/// Host-to-Controller HCI ACL data credit tracker (Bluetooth Core Spec Vol 4, Part E, §4.1).
+///
+/// Tracks uncompleted ACL TX packets per connection handle against the controller's
+/// `HCI_Read_Buffer_Size.total_acl_packets` capacity, releasing credits on
+/// `HCI_Number_Of_Completed_Packets`, `HCI_Disconnection_Complete`, `HCI_Reset`, or send errors.
+struct AclFlowControl {
+    state: StdMutex<AclCreditState>,
+    changed_tx: watch::Sender<u64>,
+    changed_rx: watch::Receiver<u64>,
+}
+
+impl AclFlowControl {
+    fn new(initial_max_credits: u16) -> Self {
+        let (changed_tx, changed_rx) = watch::channel(0u64);
+        Self {
+            state: StdMutex::new(AclCreditState {
+                enabled: false,
+                max_credits: initial_max_credits.max(1),
+                total_in_flight: 0,
+                in_flight_by_handle: HashMap::new(),
+                wait_timeout: DEFAULT_ACL_CREDIT_TIMEOUT,
+                generation: 0,
+            }),
+            changed_tx,
+            changed_rx,
+        }
+    }
+
+    fn bump_locked(&self, st: &mut AclCreditState) {
+        st.generation = st.generation.wrapping_add(1);
+        let _ = self.changed_tx.send(st.generation);
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.enabled != enabled {
+                st.enabled = enabled;
+                if !enabled {
+                    st.in_flight_by_handle.clear();
+                    st.total_in_flight = 0;
+                }
+                self.bump_locked(&mut st);
+            }
+        }
+    }
+
+    fn set_timeout(&self, timeout: Duration) {
+        if let Ok(mut st) = self.state.lock() {
+            st.wait_timeout = timeout.max(Duration::from_millis(1));
+        }
+    }
+
+    fn configure_capacity(&self, max_credits: u16) {
+        if let Ok(mut st) = self.state.lock() {
+            st.max_credits = max_credits.max(1);
+            self.bump_locked(&mut st);
+        }
+    }
+
+    fn reset(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.in_flight_by_handle.clear();
+            st.total_in_flight = 0;
+            self.bump_locked(&mut st);
+        }
+    }
+
+    fn snapshot(&self) -> (u16, u16) {
+        self.state
+            .lock()
+            .map(|st| (st.total_in_flight, st.max_credits))
+            .unwrap_or((0, 8))
+    }
+
+    async fn acquire(&self, handle: u16) -> BtResult<bool> {
+        let mut rx = self.changed_rx.clone();
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let (cur_gen, timeout, in_flight, max_credits) = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| BtError::InvalidState("ACL flow control lock poisoned".into()))?;
+                if !st.enabled {
+                    return Ok(false);
+                }
+                if st.total_in_flight < st.max_credits {
+                    st.total_in_flight = st.total_in_flight.saturating_add(1);
+                    let entry = st.in_flight_by_handle.entry(handle).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    return Ok(true);
+                }
+                (
+                    st.generation,
+                    st.wait_timeout,
+                    st.total_in_flight,
+                    st.max_credits,
+                )
+            };
+
+            let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + timeout);
+            if *rx.borrow_and_update() != cur_gen {
+                continue;
+            }
+            if tokio::time::timeout_at(dl, rx.changed()).await.is_err() {
+                // Re-check once under lock before declaring exhaustion.
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| BtError::InvalidState("ACL flow control lock poisoned".into()))?;
+                if !st.enabled {
+                    return Ok(false);
+                }
+                if st.total_in_flight < st.max_credits {
+                    st.total_in_flight = st.total_in_flight.saturating_add(1);
+                    let entry = st.in_flight_by_handle.entry(handle).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    return Ok(true);
+                }
+                return Err(BtError::Timeout(format!(
+                    "HCI ACL TX credits exhausted ({in_flight}/{max_credits} in flight on handle 0x{handle:04X})"
+                )));
+            }
+        }
+    }
+
+    fn release_failed_send(&self, handle: u16) {
+        if let Ok(mut st) = self.state.lock() {
+            let mut released = false;
+            let mut remove = false;
+            if let Some(entry) = st.in_flight_by_handle.get_mut(&handle) {
+                if *entry > 0 {
+                    *entry -= 1;
+                    released = true;
+                    remove = *entry == 0;
+                }
+            }
+            if released {
+                st.total_in_flight = st.total_in_flight.saturating_sub(1);
+                if remove {
+                    st.in_flight_by_handle.remove(&handle);
+                }
+                self.bump_locked(&mut st);
+            }
+        }
+    }
+
+    fn on_completed_packets(&self, handle: u16, count: u16) {
+        if count == 0 {
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            let mut released = 0u16;
+            let mut remove = false;
+            if let Some(entry) = st.in_flight_by_handle.get_mut(&handle) {
+                released = count.min(*entry);
+                if released > 0 {
+                    *entry -= released;
+                    remove = *entry == 0;
+                }
+            }
+            if released > 0 {
+                st.total_in_flight = st.total_in_flight.saturating_sub(released);
+                if remove {
+                    st.in_flight_by_handle.remove(&handle);
+                }
+                self.bump_locked(&mut st);
+            }
+        }
+    }
+
+    fn on_disconnect(&self, handle: u16) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(held) = st.in_flight_by_handle.remove(&handle) {
+                if held > 0 {
+                    st.total_in_flight = st.total_in_flight.saturating_sub(held);
+                    self.bump_locked(&mut st);
+                }
+            }
+        }
+    }
+}
+
 /// Asynchronous Bluetooth HCI Host controller manager.
 ///
 /// Manages:
@@ -929,7 +1126,7 @@ impl HciCmdClient {
 /// - Incoming BR/EDR `ConnectionRequest` adoption
 /// - Strict idle-only BLE passive scanning (1M PHY 30 ms / 100 ms, Extended -> Legacy fallback,
 ///   automatically stopped before Classic inquiry/paging/streaming)
-/// - ACL TX/RX plumbing & rolling 250-packet [`LinkMonitor`] tracking
+/// - ACL TX/RX plumbing, optional Host-to-Controller ACL credit flow control, & rolling 250-packet [`LinkMonitor`] tracking
 pub struct HciHost {
     transport: Arc<dyn HciTransport>,
     cmd: HciCmdClient,
@@ -937,6 +1134,7 @@ pub struct HciHost {
     ble_scan_lock: Arc<Mutex<()>>,
     keystore: Option<KeyStore>,
     link_monitor: Arc<LinkMonitor>,
+    acl_flow: Arc<AclFlowControl>,
     events_tx: broadcast::Sender<ParsedHciEvent>,
     discovery_cancel_tx: watch::Sender<u64>,
     acl_rx: Mutex<Option<mpsc::Receiver<HciAclPacket>>>,
@@ -981,6 +1179,7 @@ impl HciHost {
         let state = Arc::new(RwLock::new(SharedState::default()));
         let ble_scan_lock = Arc::new(Mutex::new(()));
         let link_monitor = Arc::new(LinkMonitor::new());
+        let acl_flow = Arc::new(AclFlowControl::new(8));
         let (events_tx, _) = broadcast::channel::<ParsedHciEvent>(256);
         let (discovery_cancel_tx, _) = watch::channel(0u64);
         let (acl_tx, acl_rx) = mpsc::channel::<HciAclPacket>(512);
@@ -994,6 +1193,7 @@ impl HciHost {
             ble_scan_lock.clone(),
             keystore.clone(),
             link_monitor.clone(),
+            acl_flow.clone(),
             events_tx.clone(),
             acl_tx,
             ble_tx,
@@ -1006,6 +1206,7 @@ impl HciHost {
             ble_scan_lock,
             keystore,
             link_monitor,
+            acl_flow,
             events_tx,
             discovery_cancel_tx,
             acl_rx: Mutex::new(Some(acl_rx)),
@@ -1040,6 +1241,26 @@ impl HciHost {
     /// Access the shared rolling 250-packet [`LinkMonitor`].
     pub fn link_monitor(&self) -> Arc<LinkMonitor> {
         self.link_monitor.clone()
+    }
+
+    /// Enable or disable Host-to-Controller HCI ACL TX credit flow control.
+    ///
+    /// When enabled, [`Self::send_acl`] caps uncompleted ACL packets at
+    /// `HCI_Read_Buffer_Size.total_acl_packets`, waiting for `Number_Of_Completed_Packets`
+    /// or `Disconnection_Complete` up to the configured credit timeout so a stalled baseband
+    /// cannot overflow USB controller TX buffers.
+    pub fn set_acl_flow_control(&self, enabled: bool) {
+        self.acl_flow.set_enabled(enabled);
+    }
+
+    /// Configure the wait timeout used when HCI ACL TX credits are exhausted.
+    pub fn set_acl_flow_control_timeout(&self, timeout: Duration) {
+        self.acl_flow.set_timeout(timeout);
+    }
+
+    /// Return `(in_flight, max_credits)` currently tracked by HCI ACL TX flow control.
+    pub fn acl_credits_in_flight(&self) -> (u16, u16) {
+        self.acl_flow.snapshot()
     }
 
     /// Access the attached [`KeyStore`], if configured.
@@ -1269,6 +1490,7 @@ impl HciHost {
             s.remote_name_target = None;
         }
         self.link_monitor.reset();
+        self.acl_flow.reset();
         Ok(())
     }
 
@@ -1505,6 +1727,7 @@ impl HciHost {
         if let Ok(mut s) = self.state.write() {
             s.buffer_size = size;
         }
+        self.acl_flow.configure_capacity(size.total_acl_packets);
         Ok(size)
     }
 
@@ -2555,6 +2778,7 @@ impl HciHost {
         payload: Vec<u8>,
     ) -> BtResult<()> {
         let clean_handle = handle & 0x0FFF;
+        let acquired_credit = self.acl_flow.acquire(clean_handle).await?;
         let sent_at = Instant::now();
         self.link_monitor.record_acl_sent_at(clean_handle, sent_at);
         let res = self
@@ -2564,6 +2788,9 @@ impl HciHost {
         if res.is_err() {
             self.link_monitor
                 .cancel_last_acl_sent(clean_handle, sent_at);
+            if acquired_credit {
+                self.acl_flow.release_failed_send(clean_handle);
+            }
         }
         res
     }
@@ -2613,6 +2840,7 @@ fn spawn_rx_dispatcher(
     ble_scan_lock: Arc<Mutex<()>>,
     keystore: Option<KeyStore>,
     link_monitor: Arc<LinkMonitor>,
+    acl_flow: Arc<AclFlowControl>,
     events_tx: broadcast::Sender<ParsedHciEvent>,
     acl_tx: mpsc::Sender<HciAclPacket>,
     ble_tx: mpsc::Sender<BleAdvReport>,
@@ -2651,6 +2879,7 @@ fn spawn_rx_dispatcher(
                         &ble_scan_lock,
                         keystore.as_ref(),
                         &link_monitor,
+                        &acl_flow,
                         &events_tx,
                         &ble_tx,
                     )
@@ -2670,6 +2899,7 @@ async fn handle_parsed_event(
     ble_scan_lock: &Arc<Mutex<()>>,
     keystore: Option<&KeyStore>,
     link_monitor: &Arc<LinkMonitor>,
+    acl_flow: &Arc<AclFlowControl>,
     events_tx: &broadcast::Sender<ParsedHciEvent>,
     ble_tx: &mpsc::Sender<BleAdvReport>,
 ) {
@@ -2691,6 +2921,7 @@ async fn handle_parsed_event(
         ParsedHciEvent::NumberOfCompletedPackets(entries) => {
             for &(handle, count) in entries {
                 link_monitor.record_acl_completed(handle, count);
+                acl_flow.on_completed_packets(handle & 0x0FFF, count);
             }
         }
         ParsedHciEvent::HardwareError { code } => {
@@ -2819,6 +3050,7 @@ async fn handle_parsed_event(
             if *status == 0x00 {
                 let h = *handle & 0x0FFF;
                 link_monitor.clear_handle(h);
+                acl_flow.on_disconnect(h);
                 if let Ok(mut s) = state.write() {
                     s.active_handles.remove(&h);
                     s.conn_epochs.remove(&h);
