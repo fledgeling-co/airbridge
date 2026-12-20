@@ -53,6 +53,8 @@ pub mod opcode {
 
 /// Control command selectors used inside opcode `0x0009`.
 pub mod control_selector {
+    /// Connection / audio routing ownership (`0x06`: `0x01` = own, `0x00` = release).
+    pub const OWNS_CONNECTION: u8 = 0x06;
     /// Game Mode / low-latency jitter buffer target (`0x0B`).
     pub const GAME_MODE_JITTER: u8 = 0x0B;
     /// Listening mode (Off / ANC / Transparency / Adaptive).
@@ -819,7 +821,22 @@ impl AacpFrame {
         Self::HeadGestureControl { enabled }
     }
 
-    /// Constructs an audio ownership claim frame for `host_mac`.
+    /// Constructs a Control Command (`0x0009`, selector `0x06`) asserting or releasing
+    /// Apple AACP connection ownership (`0x01` = own, `0x00` = release).
+    ///
+    /// Prefer this over [`Self::claim_audio_ownership`] (`0x001E`), which is not a valid
+    /// ownership command on AirPods Max (USB-C) and can stall the ACL link.
+    #[must_use]
+    pub const fn set_owns_connection(owns: bool) -> Self {
+        Self::ControlCommand {
+            selector: control_selector::OWNS_CONNECTION,
+            values: [if owns { 0x01 } else { 0x00 }, 0, 0, 0],
+        }
+    }
+
+    /// Constructs a legacy `0x001E` audio ownership claim frame for `host_mac`.
+    ///
+    /// Prefer [`Self::set_owns_connection`] (`0x0009` / selector `0x06`) for live AirPods hosts.
     #[must_use]
     pub const fn claim_audio_ownership(host_mac: [u8; 6]) -> Self {
         Self::AudioOwnership {
@@ -1496,6 +1513,18 @@ mod tests {
         }
 
         // Verify selector bytes match canonical Apple AACP control selectors.
+        assert_eq!(
+            AacpFrame::set_owns_connection(true).encode(),
+            vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x01, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            AacpFrame::set_owns_connection(false).encode(),
+            vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            AacpFrame::decode(&AacpFrame::set_owns_connection(true).encode()).unwrap(),
+            AacpFrame::set_owns_connection(true)
+        );
         assert_eq!(
             AacpFrame::set_conversation_awareness(true).encode()[6],
             0x28

@@ -17,7 +17,7 @@ use airbridge_bt::{
     HciHost, IncomingAdoptionPolicy, KeyStore, L2capChannel, L2capManager, LinkMonitor, LinkPolicy,
     ParsedHciEvent, RtpFramer, ScanEnable, SdpServer, UsbHciConfig, UsbHciTransport,
 };
-use airbridge_protocol::aacp::{control_selector, AacpFrame, AudioOwnershipAction};
+use airbridge_protocol::aacp::{control_selector, AacpFrame};
 use airbridge_protocol::ble_proximity::parse_ad_structures;
 use airbridge_protocol::latency::{
     AudioCodec as PlaybackCodec, BufferAdjuster, BufferAdjusterConfig, PaceAction,
@@ -977,16 +977,15 @@ impl DirectStream {
             .map_err(|error| error.to_string())
     }
 
+    /// Claims active AACP connection ownership (`0x0009` / selector `0x06` = `0x01`) and resumes
+    /// an AVDTP-suspended stream if needed.
+    ///
+    /// Uses Apple's `OWNS_CONNECTION` control command rather than opcode `0x001E`, which stalls
+    /// the baseband ACL link on AirPods Max (USB-C).
     pub async fn claim_audio(&self) -> Result<(), String> {
         if self.control.is_some() {
-            self.send_aacp(
-                &AacpFrame::AudioOwnership {
-                    action: AudioOwnershipAction::Claim,
-                    host_mac: *self.local_addr.as_bytes(),
-                }
-                .encode(),
-            )
-            .await?;
+            self.send_aacp(&AacpFrame::set_owns_connection(true).encode())
+                .await?;
         }
         if self.session.state() == airbridge_bt::AvdtpStreamState::Suspended {
             self.resume().await?;
